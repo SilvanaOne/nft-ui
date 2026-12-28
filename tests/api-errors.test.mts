@@ -8,7 +8,9 @@ import {
   extractBackendErrorMessage,
   extractUpdatedOfferPrice,
   formatAuroError,
+  formatRejectedTxMessage,
   inspectProverJobItem,
+  isActiveNftActionTab,
 } from "../src/lib/api-errors.ts";
 
 describe("api error classification and D1 double-pay prevention", () => {
@@ -282,5 +284,208 @@ describe("api error classification and D1 double-pay prevention", () => {
       canStartNewTransaction({ signedByUser: true, status: "unknown" }),
       false
     );
+  });
+
+  it("keeps signed NFT actions guarded across both lost proveTransaction answers until dismissed", () => {
+    const baseRecovery = {
+      isCompleted: false,
+      canRetryFresh: false,
+      hasSigned: false,
+      isInFlight: false,
+      retrySignedPayload: null as unknown | null,
+      waitingJob: null as unknown | null,
+    };
+
+    // Idle / reset tab after "I checked Minascan — start over" is not active
+    assert.equal(isActiveNftActionTab(undefined), false);
+    assert.equal(
+      isActiveNftActionTab({ isProcessing: false, recovery: baseRecovery }),
+      false
+    );
+    assert.equal(
+      isActiveNftActionTab(
+        {
+          isProcessing: false,
+          recovery: { ...baseRecovery, hasSigned: true },
+        },
+        { includePreSignInFlight: true }
+      ),
+      false
+    );
+
+    // Pre-sign in-flight blocks sibling tabs on the same NFT, but does not trigger beforeunload
+    const preSignInFlight = {
+      isProcessing: true,
+      recovery: { ...baseRecovery, isInFlight: true },
+    };
+    assert.equal(isActiveNftActionTab(preSignInFlight), false);
+    assert.equal(
+      isActiveNftActionTab(preSignInFlight, { includePreSignInFlight: true }),
+      true
+    );
+
+    // Signed and in flight
+    const signedInFlight = {
+      isProcessing: true,
+      recovery: { ...baseRecovery, hasSigned: true, isInFlight: true },
+    };
+    assert.equal(isActiveNftActionTab(signedInFlight), true);
+    assert.equal(
+      isActiveNftActionTab(signedInFlight, { includePreSignInFlight: true }),
+      true
+    );
+
+    // First lost proveTransaction answer (retrySignedPayload present)
+    const firstLost = {
+      isProcessing: true,
+      recovery: {
+        ...baseRecovery,
+        hasSigned: true,
+        isInFlight: false,
+        retrySignedPayload: { tx: {}, signedData: "{}", groupId: "tx-0" },
+      },
+    };
+    assert.equal(isActiveNftActionTab(firstLost), true);
+    assert.equal(
+      isActiveNftActionTab(firstLost, { includePreSignInFlight: true }),
+      true
+    );
+
+    // Second lost proveTransaction answer: isInFlight=false, retrySignedPayload=null, waitingJob=null, hasSigned=true
+    const secondLost = {
+      isProcessing: true,
+      recovery: {
+        ...baseRecovery,
+        hasSigned: true,
+        isInFlight: false,
+        retrySignedPayload: null,
+        waitingJob: null,
+      },
+    };
+    assert.equal(isActiveNftActionTab(secondLost), true);
+    assert.equal(
+      isActiveNftActionTab(secondLost, { includePreSignInFlight: true }),
+      true
+    );
+
+    // Pre-sign non-in-flight processing state is not active under either option mode
+    const preSignIdle = {
+      isProcessing: true,
+      recovery: baseRecovery,
+    };
+    assert.equal(isActiveNftActionTab(preSignIdle), false);
+    assert.equal(
+      isActiveNftActionTab(preSignIdle, { includePreSignInFlight: true }),
+      false
+    );
+
+    // Waiting job remains active under both option modes
+    const waitingJob = {
+      isProcessing: true,
+      recovery: {
+        ...baseRecovery,
+        hasSigned: true,
+        waitingJob: { jobId: "job1", groupId: "tx-0" },
+      },
+    };
+    assert.equal(isActiveNftActionTab(waitingJob), true);
+    assert.equal(
+      isActiveNftActionTab(waitingJob, { includePreSignInFlight: true }),
+      true
+    );
+
+    // Completed and fresh-retryable actions are excluded under both option modes
+    const completed = {
+      isProcessing: true,
+      recovery: { ...baseRecovery, hasSigned: true, isCompleted: true },
+    };
+    assert.equal(isActiveNftActionTab(completed), false);
+    assert.equal(
+      isActiveNftActionTab(completed, { includePreSignInFlight: true }),
+      false
+    );
+
+    const retryFresh = {
+      isProcessing: true,
+      recovery: { ...baseRecovery, hasSigned: true, canRetryFresh: true },
+    };
+    assert.equal(isActiveNftActionTab(retryFresh), false);
+    assert.equal(
+      isActiveNftActionTab(retryFresh, { includePreSignInFlight: true }),
+      false
+    );
+  });
+
+  it("formats network-refused transaction messages without double trailing periods", () => {
+    assert.equal(
+      formatRejectedTxMessage("Invalid_nonce"),
+      "The network refused the transaction: Invalid_nonce."
+    );
+    assert.equal(
+      formatRejectedTxMessage("Invalid_nonce."),
+      "The network refused the transaction: Invalid_nonce."
+    );
+    assert.equal(
+      formatRejectedTxMessage("Invalid_nonce..."),
+      "The network refused the transaction: Invalid_nonce."
+    );
+    assert.equal(
+      formatRejectedTxMessage("The network refused the transaction."),
+      "The network refused the transaction."
+    );
+    assert.equal(
+      formatRejectedTxMessage("The network refused the transaction.", " 2"),
+      "The network refused the transaction 2."
+    );
+    assert.equal(
+      formatRejectedTxMessage(SERVER_UNREACHABLE_MESSAGE),
+      "The network refused the transaction: The server could not be reached. Please try again."
+    );
+    assert.equal(
+      formatRejectedTxMessage("Transaction rejected!"),
+      "The network refused the transaction: Transaction rejected!"
+    );
+    assert.equal(
+      formatRejectedTxMessage("Account missing?"),
+      "The network refused the transaction: Account missing?"
+    );
+    assert.equal(
+      formatRejectedTxMessage("Transaction rejected!."),
+      "The network refused the transaction: Transaction rejected!"
+    );
+    assert.equal(
+      formatRejectedTxMessage("Error ."),
+      "The network refused the transaction: Error."
+    );
+    assert.equal(
+      formatRejectedTxMessage("Error. ."),
+      "The network refused the transaction: Error."
+    );
+    assert.equal(
+      formatRejectedTxMessage("Error..  ", " 2"),
+      "The network refused the transaction 2: Error."
+    );
+    assert.equal(
+      formatRejectedTxMessage(""),
+      "The network refused the transaction."
+    );
+    assert.equal(
+      formatRejectedTxMessage("   ...  "),
+      "The network refused the transaction."
+    );
+
+    // End-to-end: rejected prover item with no error falls back cleanly without duplicating the prefix
+    const fallbackDecision = inspectProverJobItem({
+      success: false,
+      status: "rejected",
+      hash: "5JuNoReason",
+    });
+    assert.equal(fallbackDecision.kind, "broadcast_rejected");
+    if (fallbackDecision.kind === "broadcast_rejected") {
+      assert.equal(
+        formatRejectedTxMessage(fallbackDecision.reason),
+        "The network refused the transaction."
+      );
+    }
   });
 });

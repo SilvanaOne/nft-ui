@@ -57,6 +57,8 @@ export function NftActionsTab({
   };
 
   const { address } = useContext(AddressContext);
+  const latestAddressRef = useRef(address);
+  latestAddressRef.current = address;
   const tokenBalance = address ? (nftInfo?.owner === address ? 1 : 0) : undefined;
   const [minaBalance, setMinaBalance] = useState<number | undefined>(undefined);
   const balanceReqIdRef = useRef(0);
@@ -71,29 +73,49 @@ export function NftActionsTab({
   }, []);
 
   const fetchBalance = useCallback(async () => {
+    if (!isMountedRef.current) return;
     const reqId = ++balanceReqIdRef.current;
-    if (!address) {
+    const currentAddress = latestAddressRef.current;
+    if (!currentAddress) {
       setMinaBalance(undefined);
       return;
     }
 
-    const minaBalanceRes = await balance(address);
-    if (!isMountedRef.current || balanceReqIdRef.current !== reqId) return;
-    if (minaBalanceRes.success && minaBalanceRes.balance !== undefined) {
-      setMinaBalance(minaBalanceRes.balance / 10 ** 9);
-    } else {
-      setMinaBalance(undefined);
+    try {
+      const minaBalanceRes = await balance(currentAddress);
+      if (
+        !isMountedRef.current ||
+        balanceReqIdRef.current !== reqId ||
+        latestAddressRef.current !== currentAddress
+      ) {
+        return;
+      }
+      if (minaBalanceRes.success) {
+        setMinaBalance(
+          minaBalanceRes.balance !== undefined
+            ? minaBalanceRes.balance / 10 ** 9
+            : undefined
+        );
+      }
+    } catch {
+      // Non-fatal: preserve current balance on transient transport drop
     }
-  }, [address]);
+  }, []);
 
   useEffect(() => {
+    setMinaBalance(undefined);
+    if (!address) return;
     void fetchBalance();
-  }, [fetchBalance]);
+  }, [address, fetchBalance]);
 
   const handlePostActionRefresh = useCallback(
     async (applied?: boolean) => {
       if (applied && onActionApplied) {
-        await onActionApplied();
+        try {
+          await onActionApplied();
+        } catch {
+          // Still refresh balance even if NFT info refresh fails
+        }
       }
       await fetchBalance();
     },

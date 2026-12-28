@@ -10,6 +10,7 @@ import {
 import {
   LOST_OUTCOME_WARNING,
   extractBackendErrorMessage,
+  formatRejectedTxMessage,
   inspectProverJobItem,
 } from "@/lib/api-errors";
 import { explorerAccountUrl, explorerTransactionUrl } from "@/lib/chain";
@@ -636,7 +637,7 @@ async function waitForRejectedMinaTx(params: {
     isCancelled,
   } = params;
 
-  const baseMessage = `The network refused the transaction${lineId}: ${reason}.`;
+  const baseMessage = formatRejectedTxMessage(reason, lineId);
   const finalNotice = `${baseMessage} ${LOST_OUTCOME_WARNING}`;
 
   if (!hash) {
@@ -733,8 +734,11 @@ async function waitForRejectedMinaTx(params: {
       }
 
       if (txState === "failed") {
-        const failReason = statusRes.status.error
-          ? `Transaction${lineId} failed: ${statusRes.status.error}`
+        const statusError = statusRes.status.error
+          ? extractBackendErrorMessage(statusRes.status.error, "")
+          : "";
+        const failReason = statusError
+          ? `Transaction${lineId} failed: ${statusError}`
           : baseMessage;
         updateTimelineItem({
           groupId,
@@ -875,8 +879,11 @@ export async function waitForMinaTx(params: {
 
       // C6: Stop immediately when transaction fails on-chain
       if (txState === "failed") {
-        const failReason = statusRes.status.error
-          ? `Transaction${lineId} failed: ${statusRes.status.error}`
+        const statusError = statusRes.status.error
+          ? extractBackendErrorMessage(statusRes.status.error, "")
+          : "";
+        const failReason = statusError
+          ? `Transaction${lineId} failed: ${statusError}`
           : `Transaction${lineId} failed on Mina.`;
         updateTimelineItem({
           groupId,

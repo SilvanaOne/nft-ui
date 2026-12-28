@@ -300,11 +300,18 @@ export default function NftDetails({
           return;
         }
       }
-      const liveInfo = await getNFTInfo({
-        collectionAddress,
-        nftAddress: tokenAddress,
-      });
-      if (!isMountedRef.current) return;
+      let liveInfo: Awaited<ReturnType<typeof getNFTInfo>>;
+      try {
+        liveInfo = await getNFTInfo({
+          collectionAddress,
+          nftAddress: tokenAddress,
+        });
+      } catch {
+        continue;
+      }
+      if (!isMountedRef.current || activeTargetRef.current !== targetKey) {
+        return;
+      }
       if (liveInfo.success && liveInfo.info?.nft) {
         const nextNft = liveInfo.info.nft;
         dispatch({
@@ -336,23 +343,27 @@ export default function NftDetails({
     }
 
     if (!isMountedRef.current || activeTargetRef.current !== targetKey) return;
-    const txRes = await getTransactions({
-      collectionAddress,
-      nftAddress: tokenAddress,
-    });
-    if (!isMountedRef.current) return;
-    if (txRes.success) {
-      dispatch({
-        type: "SET_NFT_TRANSACTIONS",
-        payload: {
-          collectionAddress,
-          tokenAddress,
-          transactions: txRes.transactions,
-        },
+    try {
+      const txRes = await getTransactions({
+        collectionAddress,
+        nftAddress: tokenAddress,
       });
-      if (activeTargetRef.current === targetKey) {
+      if (!isMountedRef.current || activeTargetRef.current !== targetKey) {
+        return;
+      }
+      if (txRes.success) {
+        dispatch({
+          type: "SET_NFT_TRANSACTIONS",
+          payload: {
+            collectionAddress,
+            tokenAddress,
+            transactions: txRes.transactions,
+          },
+        });
         setTxError(undefined);
       }
+    } catch {
+      // Non-fatal: keep existing transactions if a transient network error occurs
     }
   }, [collectionAddress, tokenAddress, dispatch]);
 

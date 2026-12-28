@@ -395,7 +395,6 @@ const LaunchToken: React.FC = () => {
         return undefined;
       }
 
-      didHydrateRef.current = true;
       dispatch({
         type: "HYDRATE_PERSISTED_LAUNCH",
         payload: {
@@ -403,6 +402,11 @@ const LaunchToken: React.FC = () => {
           timelineGroups: buildHydratedTimeline(initialPersisted),
         },
       });
+      if (initialPersisted.status === "completed") {
+        clearPersistedLaunchProgress();
+        return undefined;
+      }
+      didHydrateRef.current = true;
     }
 
     if (!didHydrateRef.current) {
@@ -487,6 +491,24 @@ const LaunchToken: React.FC = () => {
     setWaitingJobId,
     updateTimelineItem,
   ]);
+
+  // Round 3 Point 4: Keep one-shot completed launch cleanup consistent across BFCache (Browser Back) returns
+  useEffect(() => {
+    if (!state.isCompleted) return undefined;
+    const handlePageShow = (event: PageTransitionEvent) => {
+      if (!event.persisted || inFlightRef.current) return;
+      const persisted = readPersistedLaunchProgress();
+      if (persisted?.status === "completed") {
+        clearPersistedLaunchProgress();
+      } else if (!persisted) {
+        dispatch({ type: "RESET_LAUNCH", payload: { keepFormData: false } });
+      }
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, [dispatch, state.isCompleted]);
 
   const handleLaunchButtonClick = (data: LaunchCollectionData) => {
     if (inFlightRef.current || state.isInFlight) return;

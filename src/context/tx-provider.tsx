@@ -8,6 +8,7 @@ import {
   useState,
 } from "react";
 import { useStore } from "zustand";
+import { isActiveNftActionTab } from "@/lib/api-errors";
 import { type TransactionStore, createTransactionStore } from "./action";
 
 export type TransactionStoreApi = ReturnType<typeof createTransactionStore>;
@@ -24,15 +25,7 @@ function hasActiveSignedTransaction(store: TransactionStore): boolean {
   for (const collectionBucket of Object.values(store.transactionStates)) {
     for (const tokenBucket of Object.values(collectionBucket)) {
       for (const tabState of Object.values(tokenBucket)) {
-        const rec = tabState.recovery;
-        if (!tabState.isProcessing || rec.isCompleted || rec.canRetryFresh) {
-          continue;
-        }
-        if (
-          (rec.hasSigned && rec.isInFlight) ||
-          rec.retrySignedPayload !== null ||
-          rec.waitingJob !== null
-        ) {
+        if (isActiveNftActionTab(tabState)) {
           return true;
         }
       }

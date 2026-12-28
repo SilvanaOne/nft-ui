@@ -25,7 +25,7 @@ import {
   useTransactionStore,
 } from "@/context/tx-provider";
 import { proveTransaction } from "@/lib/api";
-import { LOST_OUTCOME_WARNING } from "@/lib/api-errors";
+import { LOST_OUTCOME_WARNING, isActiveNftActionTab } from "@/lib/api-errors";
 import { explorerAccountUrl } from "@/lib/chain";
 import type {
   TokenAction,
@@ -190,16 +190,11 @@ export function NftActionComponent({
   const nftTabsBucket = transactionStates[collectionAddress]?.[tokenAddress];
   const tabState = nftTabsBucket?.[tab];
   const otherActiveTab = nftTabsBucket
-    ? Object.entries(nftTabsBucket).find(([otherTab, otherState]) => {
-        if (otherTab === tab || !otherState?.isProcessing) return false;
-        const r = otherState.recovery;
-        if (r.isCompleted || r.canRetryFresh) return false;
-        return (
-          r.isInFlight ||
-          r.retrySignedPayload !== null ||
-          r.waitingJob !== null
-        );
-      })?.[0]
+    ? Object.entries(nftTabsBucket).find(
+        ([otherTab, otherState]) =>
+          otherTab !== tab &&
+          isActiveNftActionTab(otherState, { includePreSignInFlight: true })
+      )?.[0]
     : undefined;
   const isProcessing = tabState?.isProcessing ?? false;
   const timelineItems = tabState?.timelineItems ?? [];
@@ -331,6 +326,16 @@ export function NftActionComponent({
                   : {}),
               }
             : null,
+      });
+    } catch {
+      const currentRecovery =
+        store.getState().transactionStates[collectionAddress]?.[tokenAddress]?.[
+          tab
+        ]?.recovery;
+      const alreadySigned = Boolean(currentRecovery?.hasSigned);
+      updateRecovery({
+        canRetryFresh: !alreadySigned,
+        isInFlight: false,
       });
     } finally {
       updateRecovery({ isInFlight: false });
@@ -786,7 +791,7 @@ export function NftActionComponent({
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={busy}
+                  disabled={busy || Boolean(otherActiveTab)}
                   onClick={() => {
                     const exactPrice = Number(recovery.updatedPriceRaw);
                     if (Number.isFinite(exactPrice) && exactPrice > 0) {

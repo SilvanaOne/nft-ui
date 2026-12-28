@@ -250,6 +250,51 @@ export function inspectProverJobItem(
   return { kind: "missing_payload" };
 }
 
+export interface ActionGuardState {
+  isProcessing: boolean;
+  recovery: {
+    isCompleted: boolean;
+    canRetryFresh: boolean;
+    hasSigned: boolean;
+    isInFlight: boolean;
+    retrySignedPayload: unknown | null;
+    waitingJob: unknown | null;
+  };
+}
+
+export function isActiveNftActionTab(
+  tabState: ActionGuardState | undefined,
+  options?: { includePreSignInFlight?: boolean }
+): boolean {
+  if (!tabState?.isProcessing) return false;
+  const r = tabState.recovery;
+  if (r.isCompleted || r.canRetryFresh) return false;
+  if (
+    r.hasSigned ||
+    r.retrySignedPayload !== null ||
+    r.waitingJob !== null
+  ) {
+    return true;
+  }
+  return Boolean(options?.includePreSignInFlight && r.isInFlight);
+}
+
+export function formatRejectedTxMessage(
+  reason: string,
+  lineId = ""
+): string {
+  const cleanReason = reason.trim().replace(/[\s.]+$/, "");
+  if (
+    !cleanReason ||
+    /^[.!?]+$/.test(cleanReason) ||
+    /^the network refused the transaction[!?]*$/i.test(cleanReason)
+  ) {
+    return `The network refused the transaction${lineId}.`;
+  }
+  const suffix = /[!?]$/.test(cleanReason) ? "" : ".";
+  return `The network refused the transaction${lineId}: ${cleanReason}${suffix}`;
+}
+
 export function formatAuroError(error: unknown): string {
   const code =
     error && typeof error === "object" && "code" in error
