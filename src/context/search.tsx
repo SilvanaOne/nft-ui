@@ -1,4 +1,7 @@
-import React, { createContext, useState } from "react";
+"use client";
+
+import type React from "react";
+import { createContext, useState } from "react";
 
 interface SearchProviderProps {
   children: React.ReactNode;

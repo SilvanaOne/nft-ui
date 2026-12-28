@@ -1,189 +1,242 @@
-/* eslint-disable react/no-unescaped-entities */
-import React, { useState } from "react";
-import { MintAddress, Trait } from "@/lib/token";
+"use client";
 
-const initialTraits: Trait[] = [
-  {
-    key: "",
-    value: "",
-    isPrivate: false,
-  },
-];
+import { Plus, X } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import type { Trait } from "@/lib/token";
 
 export interface TraitsModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialTraits?: Trait[];
   onSubmit: (traits: Trait[]) => void;
   title?: string;
   buttonText: string;
 }
 
+interface EditableTrait extends Trait {
+  id: string;
+}
+
+const MAX_TRAITS = 50;
+
 export function TraitModalForm({
+  open,
+  onOpenChange,
+  initialTraits,
   onSubmit,
-  title,
+  title = "Traits",
   buttonText,
 }: TraitsModalProps) {
-  const [traits, setTraits] = useState<Trait[]>(initialTraits);
+  const baseId = useId();
+  const nextIdRef = useRef(1);
 
-  const handleSubmit = () => {
-    if (onSubmit) {
-      onSubmit(
-        traits.filter((trait) => trait.key !== "" && trait.value !== "")
+  const makeEmptyRow = (): EditableTrait => {
+    const id = `trait-${nextIdRef.current}`;
+    nextIdRef.current += 1;
+    return { id, key: "", value: "", isPrivate: false };
+  };
+
+  const toEditable = (list?: Trait[]): EditableTrait[] => {
+    if (list && list.length > 0) {
+      return list.map((t) => {
+        const id = `trait-${nextIdRef.current}`;
+        nextIdRef.current += 1;
+        return { ...t, id };
+      });
+    }
+    return [makeEmptyRow()];
+  };
+
+  const [traits, setTraits] = useState<EditableTrait[]>(() =>
+    toEditable(initialTraits)
+  );
+
+  useEffect(() => {
+    if (open) {
+      setTraits(
+        initialTraits && initialTraits.length > 0
+          ? initialTraits.map((t) => {
+              const id = `trait-${nextIdRef.current}`;
+              nextIdRef.current += 1;
+              return { ...t, id };
+            })
+          : [
+              (() => {
+                const id = `trait-${nextIdRef.current}`;
+                nextIdRef.current += 1;
+                return { id, key: "", value: "", isPrivate: false };
+              })(),
+            ]
       );
     }
+  }, [open, initialTraits]);
+
+  const handleSave = () => {
+    const cleaned = traits
+      .map((t) => ({
+        key: t.key.trim().slice(0, 30),
+        value: t.value.trim().slice(0, 30),
+        isPrivate: Boolean(t.isPrivate),
+      }))
+      .filter((t) => t.key !== "" && t.value !== "")
+      .slice(0, MAX_TRAITS);
+    onSubmit(cleaned);
+    onOpenChange(false);
   };
 
   return (
-    <div
-      className="modal fade"
-      id="TraitsModal"
-      tabIndex={-1}
-      aria-labelledby="addTraitsLabel"
-      aria-hidden="true"
-    >
-      <div className="modal-dialog max-w-3xl">
-        <div className="modal-content">
-          <div className="modal-header">
-            {title && (
-              <h5 className="modal-title text-sm" id="addPropertiesLabel">
-                {title}
-              </h5>
-            )}
-            <button
-              type="button"
-              className="btn-close"
-              data-bs-dismiss="modal"
-              aria-label="Close"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="h-6 w-6 fill-jacarta-700 dark:fill-white"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z" />
-              </svg>
-            </button>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>
+            Add custom key/value traits (up to 30 characters each). Mark a trait
+            as private to keep its value off public metadata.
+          </DialogDescription>
+        </DialogHeader>
+
+        <div className="max-h-[55vh] space-y-3 overflow-y-auto pr-1">
+          <div className="grid grid-cols-[auto_1fr_1fr_auto] items-center gap-2 text-xs font-semibold text-jacarta-600 dark:text-jacarta-200">
+            <span className="w-10" />
+            <span>Key</span>
+            <span>Value</span>
+            <span className="w-14 text-center">Private</span>
           </div>
 
-          <div className="modal-body p-6">
-            <div className="relative my-3 flex items-center" key="title-mint">
-              <div className="w-2/6 flex justify-center">
-                <label className="mb-3 text-sm block font-display font-semibold text-jacarta-700 dark:text-white text-center">
-                  Key
-                </label>
-              </div>
-
-              <div className="w-3/6 flex justify-center">
-                <label className="mb-3 text-sm block font-display  font-semibold text-jacarta-700 dark:text-white text-center">
-                  Value
-                </label>
-              </div>
-
-              <div className="w-1/6 flex justify-center items-center">
-                <label className="mb-3 text-sm block font-display  font-semibold text-jacarta-700 dark:text-white text-center">
-                  Private
-                </label>
-              </div>
-            </div>
-            {traits.map((trait, index) => (
-              <div className="relative  flex items-center" key={index}>
+          {traits.map((trait, index) => {
+            const keyId = `${baseId}-${trait.id}-key`;
+            const valId = `${baseId}-${trait.id}-val`;
+            const privId = `${baseId}-${trait.id}-priv`;
+            return (
+              <div
+                key={trait.id}
+                className="grid grid-cols-[auto_1fr_1fr_auto] items-center gap-2"
+              >
                 <button
+                  type="button"
+                  aria-label={`Remove trait row ${index + 1}`}
                   onClick={() =>
                     setTraits((items) => {
-                      const newTraits = [...items];
-                      newTraits.splice(index, 1);
-                      return newTraits;
+                      const next = items.filter((item) => item.id !== trait.id);
+                      return next.length > 0 ? next : [makeEmptyRow()];
                     })
                   }
-                  className="flex h-12 w-12 shrink-0 items-center justify-center self-end rounded-l-lg border border-r-0 border-jacarta-100 bg-jacarta-50 hover:bg-jacarta-100 dark:border-jacarta-600 dark:bg-jacarta-700"
+                  className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-jacarta-100 bg-jacarta-50 text-jacarta-600 hover:border-red-600 hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200 dark:hover:text-red-300"
                 >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 24 24"
-                    width="24"
-                    height="24"
-                    className="h-6 w-6 fill-jacarta-500 dark:fill-jacarta-300"
-                  >
-                    <path fill="none" d="M0 0h24v24H0z"></path>
-                    <path d="M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z"></path>
-                  </svg>
+                  <X className="h-4 w-4" aria-hidden="true" />
                 </button>
 
-                <div className="w-2/5">
+                <div className="min-w-0">
+                  <label htmlFor={keyId} className="sr-only">
+                    Trait {index + 1} key
+                  </label>
                   <input
+                    id={keyId}
                     type="text"
-                    className="h-12 w-full border border-r-0 border-jacarta-100 text-sm focus:ring-inset focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder-jacarta-300"
-                    placeholder="key (max 30 chars)"
+                    maxLength={30}
+                    placeholder="Key (max 30 chars)"
                     value={trait.key}
                     onChange={(e) => {
-                      setTraits((items) => {
-                        const newTraits = [...items];
-                        newTraits[index].key = e.target.value.slice(0, 30);
-                        return newTraits;
-                      });
+                      const val = e.target.value.slice(0, 30);
+                      setTraits((items) =>
+                        items.map((item) =>
+                          item.id === trait.id ? { ...item, key: val } : item
+                        )
+                      );
                     }}
+                    className="h-10 w-full min-w-0 rounded-lg border border-jacarta-100 bg-white px-3 text-sm text-jacarta-700 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 dark:border-jacarta-500 dark:bg-jacarta-700 dark:text-white"
                   />
                 </div>
 
-                <div className="w-2/5">
+                <div className="min-w-0">
+                  <label htmlFor={valId} className="sr-only">
+                    Trait {index + 1} value
+                  </label>
                   <input
+                    id={valId}
                     type="text"
-                    className="h-12 w-full rounded-r-lg border border-jacarta-100 text-sm focus:ring-inset focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder-jacarta-300"
-                    placeholder="value (max 30 chars)"
+                    maxLength={30}
+                    placeholder="Value (max 30 chars)"
                     value={trait.value}
                     onChange={(e) => {
-                      setTraits((items) => {
-                        const newTraits = [...items];
-                        newTraits[index].value = e.target.value.slice(0, 30);
-                        return newTraits;
-                      });
+                      const val = e.target.value.slice(0, 30);
+                      setTraits((items) =>
+                        items.map((item) =>
+                          item.id === trait.id ? { ...item, value: val } : item
+                        )
+                      );
                     }}
+                    className="h-10 w-full min-w-0 rounded-lg border border-jacarta-100 bg-white px-3 text-sm text-jacarta-700 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 dark:border-jacarta-500 dark:bg-jacarta-700 dark:text-white"
                   />
                 </div>
-                <div className="w-1/5 flex items-center justify-center">
+
+                <div className="flex w-14 justify-center">
+                  <label htmlFor={privId} className="sr-only">
+                    Trait {index + 1} private
+                  </label>
                   <input
+                    id={privId}
                     type="checkbox"
-                    value="checkbox"
-                    name="private"
-                    checked={trait.isPrivate ?? false}
+                    checked={Boolean(trait.isPrivate)}
                     onChange={(e) => {
-                      setTraits((items) => {
-                        const newTraits = [...items];
-                        newTraits[index].isPrivate = e.target.checked;
-                        return newTraits;
-                      });
+                      const checked = e.target.checked;
+                      setTraits((items) =>
+                        items.map((item) =>
+                          item.id === trait.id
+                            ? { ...item, isPrivate: checked }
+                            : item
+                        )
+                      );
                     }}
-                    className="relative h-6 w-[2.625rem] cursor-pointer appearance-none rounded-full border-none bg-jacarta-100 after:absolute after:top-[0.1875rem] after:left-[0.1875rem] after:h-[1.125rem] after:w-[1.125rem] after:rounded-full after:bg-jacarta-400 after:transition-all checked:bg-accent checked:bg-none checked:after:left-[1.3125rem] checked:after:bg-white checked:hover:bg-accent focus:ring-transparent focus:ring-offset-0 checked:focus:bg-accent"
+                    className="h-5 w-5 rounded border-jacarta-300 text-accent focus:ring-accent dark:border-jacarta-500 dark:bg-jacarta-700 dark:focus:ring-offset-jacarta-800"
                   />
                 </div>
               </div>
-            ))}
+            );
+          })}
 
-            <button
+          <div className="flex flex-wrap items-center gap-3">
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={traits.length >= MAX_TRAITS}
               onClick={() =>
-                setTraits((items) => [...items, { key: "", value: "" }])
+                setTraits((items) =>
+                  items.length >= MAX_TRAITS
+                    ? items
+                    : [...items, makeEmptyRow()]
+                )
               }
-              className="mt-2 rounded-full border-2 border-accent py-2 px-8 text-center text-sm font-semibold text-accent transition-all hover:bg-accent hover:text-white"
             >
-              Add More
-            </button>
-          </div>
-
-          <div className="modal-footer">
-            <div className="flex items-center justify-center space-x-4">
-              <button
-                type="button"
-                data-bs-dismiss="modal"
-                className="rounded-full bg-accent py-3 px-8 text-center font-semibold text-white shadow-accent-volume transition-all hover:bg-accent-dark"
-                onClick={handleSubmit}
-              >
-                {buttonText}
-              </button>
-            </div>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Add trait
+            </Button>
+            {traits.length >= MAX_TRAITS && (
+              <span className="text-xs text-jacarta-500 dark:text-jacarta-300">
+                Maximum {MAX_TRAITS} traits per NFT.
+              </span>
+            )}
           </div>
         </div>
-      </div>
-    </div>
+
+        <DialogFooter className="gap-2">
+          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button variant="primary" onClick={handleSave}>
+            {buttonText}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

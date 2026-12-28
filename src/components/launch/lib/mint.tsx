@@ -1,84 +1,111 @@
 "use client";
 
-import {
-  UpdateTimelineItemFunction,
-  LineId,
-  GroupId,
-  messages,
-} from "./messages";
-import { debug } from "@/lib/debug";
-import { getChain } from "@/lib/chain";
-import { log } from "@/lib/log";
-import {
-  buildCollectionLaunchTransaction,
-  proveTransaction,
-  MintTransaction,
-  buildMintTransaction,
-} from "@/lib/api";
-import {
+import type {
   LaunchNftCollectionStandardAdminParams,
   NftMintTransactionParams,
   NftTransaction,
 } from "@silvana-one/api";
-import { LaunchCollectionData } from "@/lib/token";
-const DEBUG = debug();
-const chain = getChain();
+import type {
+  KeyBackupOutcome,
+  KeyBackupRequest,
+} from "@/components/launch/KeyBackupDialog";
+import type { LaunchBackupArtifacts } from "@/context/launch";
+import {
+  type MintTransaction,
+  buildCollectionLaunchTransaction,
+  buildMintTransaction,
+  proveTransaction,
+} from "@/lib/api";
+import {
+  type ApiRecoveryAction,
+  LOST_OUTCOME_WARNING,
+  formatAuroError,
+} from "@/lib/api-errors";
+import { getChainId } from "@/lib/chain";
+import { log } from "@/lib/log";
+import type { LaunchCollectionData } from "@/lib/token";
+import { truncateUtf8Bytes } from "@/lib/validation";
+import { getAuroProvider } from "@/lib/wallet";
+import {
+  type GroupId,
+  type UpdateTimelineItemFunction,
+  messages,
+} from "./messages";
+import { renderUnknownOutcomeNotice } from "./mina-tx";
+
+export interface SignedProvePayload {
+  tx: NftTransaction;
+  signedData: string;
+  collectionAddress: string;
+  nftAddress: string;
+  privateMetadata: string;
+  metadataFileName: string;
+  encryptedKeysJson?: string;
+  keysFileName?: string;
+}
+
+export type MintNftResult =
+  | {
+      success: true;
+      jobId: string;
+      collectionAddress: string;
+      nftAddress: string;
+      privateMetadata: string;
+      metadataFileName: string;
+      encryptedKeysJson?: string;
+      keysFileName?: string;
+    }
+  | {
+      success: false;
+      error: string;
+      signedByUser: boolean;
+      cancelled?: boolean;
+      rateLimitedLocally?: boolean;
+      recoveryAction?: ApiRecoveryAction;
+      retrySignedPayload?: SignedProvePayload;
+    };
 
 export async function mintNFT(params: {
   data: LaunchCollectionData;
   image: string;
   banner: string | undefined;
   sender: string;
-  updateTimelineItem: UpdateTimelineItemFunction;
   groupId: GroupId;
-}): Promise<
-  | {
-      success: false;
-      error: string;
-    }
-  | {
-      success: true;
-      jobId: string;
-      collectionAddress: string;
-      nftAddress: string | undefined;
-      privateMetadata: string;
-      metadataFileName: string;
-      privateKeys: string;
-      keysFileName: string;
-      storage: string;
-      metadataRoot: string;
-    }
-> {
-  const { data, sender, image, banner, updateTimelineItem, groupId } = params;
-  const { symbol, name, description, adminAddress, traits, mintType } = data;
+  updateTimelineItem: UpdateTimelineItemFunction;
+  requestKeyBackup: (request: KeyBackupRequest) => Promise<KeyBackupOutcome>;
+  onBackupReady?: (artifacts: LaunchBackupArtifacts) => void;
+}): Promise<MintNftResult> {
+  const {
+    data,
+    image,
+    banner,
+    sender,
+    groupId,
+    updateTimelineItem,
+    requestKeyBackup,
+    onBackupReady,
+  } = params;
+  const { symbol, description, traits, mintType } = data;
+  let signedPayload: SignedProvePayload | undefined;
 
   try {
-    const mina = (window as any).mina;
-    if (mina === undefined || mina?.isAuro !== true) {
-      log.error("deployToken: no Auro Wallet found");
+    const mina = getAuroProvider();
+    if (!mina?.sendTransaction) {
       updateTimelineItem({
         groupId,
-        update: {
-          lineId: "error",
-          content: "No Auro Wallet found",
-          status: "error",
-        },
+        update: messages.noAuroWallet,
       });
       return {
         success: false,
-        error: "No Auro Wallet found",
+        error: "Auro Wallet was not found in this browser.",
+        signedByUser: false,
       };
     }
 
-    let reply: MintTransaction | undefined = undefined;
+    let reply: MintTransaction | undefined;
 
     if (mintType === "collection") {
       const collectionName = data.name;
-      console.log(`Launching new NFT collection ${collectionName}...`, {
-        sender,
-        collectionName,
-      });
-
       const collectionLaunchParams: LaunchNftCollectionStandardAdminParams = {
         txType: "nft:launch",
         collectionName,
@@ -90,7 +117,7 @@ export async function mintNFT(params: {
         },
         sender,
         adminContract: "standard",
-        symbol: "NFT",
+        symbol: symbol.trim() || "NFT",
         masterNFT: {
           name: collectionName,
           data: {
@@ -115,22 +142,13 @@ export async function mintNFT(params: {
         },
       };
 
-      if (DEBUG)
-        console.log("launchCollection: building tx", {
-          collectionLaunchParams,
-        });
       const launchReply = await buildCollectionLaunchTransaction(
         collectionLaunchParams
       );
-      console.log("launchCollection: build tx result", {
-        launchReply,
-      });
       if (!launchReply.success) {
-        if (DEBUG)
-          console.log("Error in launchCollection", {
-            error: launchReply.error,
-          });
-        log.error("Error in launchCollection", { error: launchReply.error });
+        log.error("launch_collection_build_failed", {
+          message: launchReply.error,
+        });
         updateTimelineItem({
           groupId,
           update: {
@@ -142,34 +160,24 @@ export async function mintNFT(params: {
         return {
           success: false,
           error: launchReply.error,
+          signedByUser: false,
+          recoveryAction: launchReply.recoveryAction,
         };
       }
       reply = launchReply.tx;
-    }
-
-    if (mintType === "nft") {
-      console.log(`new NFT collection ${data.name}...`, {
-        sender,
-      });
-
+    } else {
       if (!data.collectionAddress) {
-        log.error("mintNFT: Collection address is not set");
+        const errorMsg = "Collection address is not set.";
         updateTimelineItem({
           groupId,
-          update: {
-            lineId: "error",
-            content: "Collection address is not set",
-            status: "error",
-          },
+          update: { lineId: "error", content: errorMsg, status: "error" },
         });
-        return {
-          success: false,
-          error: "Collection address is not set",
-        };
+        return { success: false, error: errorMsg, signedByUser: false };
       }
+
       const mintParams: NftMintTransactionParams = {
         txType: "nft:mint",
-        memo: `mint NFT ${data.name}`,
+        memo: truncateUtf8Bytes(`mint NFT ${data.name}`, 32),
         sender,
         collectionAddress: data.collectionAddress,
         nftMintParams: {
@@ -196,17 +204,9 @@ export async function mintNFT(params: {
         },
       };
 
-      if (DEBUG)
-        console.log("Mint NFT: building tx", {
-          mintParams,
-        });
       const mintReply = await buildMintTransaction(mintParams);
       if (!mintReply.success) {
-        if (DEBUG)
-          console.log("Error in mintNFT", {
-            error: mintReply.error,
-          });
-        log.error("Error in mintNFT", { error: mintReply.error });
+        log.error("mint_nft_build_failed", { message: mintReply.error });
         updateTimelineItem({
           groupId,
           update: {
@@ -218,59 +218,158 @@ export async function mintNFT(params: {
         return {
           success: false,
           error: mintReply.error,
+          signedByUser: false,
+          recoveryAction: mintReply.recoveryAction,
         };
       }
       reply = mintReply.tx;
     }
 
-    if (!reply) {
-      log.error("mintNFT: Failed to build transaction");
-      updateTimelineItem({
-        groupId,
-        update: {
-          lineId: "error",
-          content: "Failed to build transaction",
-          status: "error",
-        },
-      });
-      return { success: false, error: "Failed to build transaction" };
-    }
     updateTimelineItem({
       groupId,
       update: {
         lineId: "txPrepared",
         content:
           mintType === "collection"
-            ? "NFT collection launch transaction is built"
-            : "NFT mint transaction is built",
+            ? "Collection launch transaction built"
+            : "NFT mint transaction built",
         status: "success",
       },
     });
+
+    // S7 / D8: Gate wallet signing behind encrypted key backup dialog (or explicit opt-out checkbox)
+    updateTimelineItem({
+      groupId,
+      update: messages.privateKeysSaved,
+    });
+
+    const backupOutcome = await requestKeyBackup({
+      mintType: reply.mintType,
+      collectionAddress: reply.collectionAddress,
+      ...(reply.mintType === "nft" ? { nftAddress: reply.nftAddress } : {}),
+      privateKeysJson: reply.privateKeys,
+      keysFileName: reply.keysFileName,
+    });
+
+    if (!backupOutcome.proceed) {
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "privateKeysSaved",
+          content: "Cancelled before wallet signing.",
+          status: "error",
+        },
+      });
+      return {
+        success: false,
+        error: "Cancelled before wallet signing.",
+        signedByUser: false,
+        cancelled: true,
+      };
+    }
+
+    onBackupReady?.({
+      encryptedKeysJson: backupOutcome.encryptedKeysJson,
+      keysFileName: backupOutcome.keysFileName,
+      privateMetadata: reply.privateMetadata,
+      metadataFileName: reply.metadataFileName,
+    });
+
+    updateTimelineItem({
+      groupId,
+      update: {
+        lineId: "privateKeysSaved",
+        content: backupOutcome.downloaded
+          ? "Encrypted private-key JSON file downloaded."
+          : "Continued without downloading key backup (confirmed by user).",
+        status: backupOutcome.downloaded ? "success" : "warning",
+      },
+    });
+
     updateTimelineItem({
       groupId,
       update: messages.txSigned,
     });
 
-    const payloads = reply.tx;
-    const txResult = await mina?.sendTransaction(payloads.walletPayload);
-    if (DEBUG) console.log("Transaction result", txResult);
-    payloads.signedData = txResult?.signedData;
+    const expectedChain = getChainId();
+    if (mina.requestNetwork) {
+      let currentNetwork: string | undefined;
+      try {
+        currentNetwork = (await mina.requestNetwork())?.networkID;
+      } catch {
+        currentNetwork = undefined;
+      }
+      if (currentNetwork !== expectedChain) {
+        const errorMsg = `Please switch Auro Wallet to ${expectedChain} and try again.`;
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: "txSigned",
+            content: errorMsg,
+            status: "error",
+          },
+        });
+        return {
+          success: false,
+          error: errorMsg,
+          signedByUser: false,
+        };
+      }
+    }
 
-    if (payloads.signedData === undefined) {
-      if (DEBUG) console.log("No signed data");
+    const payloads: NftTransaction = { ...reply.tx };
+    const walletTx = payloads.walletPayload?.transaction;
+    if (!walletTx) {
+      const errorMsg = "Backend did not return a signable wallet transaction.";
       updateTimelineItem({
         groupId,
         update: {
-          lineId: "noUserSignature",
-          content: messages.noUserSignature.content,
+          lineId: "txSigned",
+          content: errorMsg,
           status: "error",
         },
       });
-      log.error("deployToken: No user signature received");
-
       return {
         success: false,
-        error: "No user signature received",
+        error: errorMsg,
+        signedByUser: false,
+      };
+    }
+
+    let signedData: string | undefined;
+    try {
+      const txResult = await mina.sendTransaction({
+        ...payloads.walletPayload,
+        onlySign: true,
+        transaction: walletTx,
+      });
+      signedData = txResult?.signedData;
+    } catch (walletErr: unknown) {
+      const errorMsg = formatAuroError(walletErr);
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txSigned",
+          content: errorMsg,
+          status: "error",
+        },
+      });
+      return {
+        success: false,
+        error: errorMsg,
+        signedByUser: false,
+      };
+    }
+
+    if (!signedData) {
+      updateTimelineItem({
+        groupId,
+        update: messages.noUserSignature,
+      });
+      return {
+        success: false,
+        error: "No wallet signature received.",
+        signedByUser: false,
       };
     }
 
@@ -278,7 +377,7 @@ export async function mintNFT(params: {
       groupId,
       update: {
         lineId: "txSigned",
-        content: "Transaction is signed",
+        content: "Transaction signed in Auro Wallet",
         status: "success",
       },
     });
@@ -287,59 +386,123 @@ export async function mintNFT(params: {
       groupId,
       update: messages.txProved,
     });
-    payloads.sendTransaction = false;
-    const proveReply = await proveTransaction({
-      tx: payloads,
-      signedData: payloads.signedData,
-    });
 
-    if (DEBUG) console.log("Sent transaction, jobId", proveReply);
-    if (proveReply.success === false) {
-      log.error("mintNFT: Transaction prove job failed", { symbol });
-      console.error("JobId is undefined");
+    signedPayload = {
+      tx: payloads,
+      signedData,
+      collectionAddress: reply.collectionAddress,
+      nftAddress: reply.nftAddress,
+      privateMetadata: reply.privateMetadata,
+      metadataFileName: reply.metadataFileName,
+      encryptedKeysJson: backupOutcome.encryptedKeysJson,
+      keysFileName: backupOutcome.keysFileName,
+    };
+
+    let proveReply: Awaited<ReturnType<typeof proveTransaction>>;
+    try {
+      proveReply = await proveTransaction({
+        tx: payloads,
+        signedData,
+        sendTransaction: true,
+      });
+    } catch {
       updateTimelineItem({
         groupId,
         update: {
-          lineId: "deployTransactionProveJobFailed",
-          content: messages.deployTransactionProveJobFailed.content,
-          status: "error",
+          lineId: "txProved",
+          content: renderUnknownOutcomeNotice({
+            message: LOST_OUTCOME_WARNING,
+            senderAddress: sender,
+          }),
+          status: "warning",
         },
       });
-      log.error("mintNFT: Transaction prove job failed");
+      log.error("mint_nft_prove_transport_error", {
+        message: LOST_OUTCOME_WARNING,
+      });
       return {
         success: false,
-        error: "Transaction prove job failed",
+        error: LOST_OUTCOME_WARNING,
+        signedByUser: true,
+        recoveryAction: "retry_same_signed_tx",
+        retrySignedPayload: signedPayload,
       };
     }
 
-    const jobId = proveReply.jobId;
+    if (!proveReply.success) {
+      const isRetryableSameTx =
+        proveReply.recoveryAction === "retry_same_signed_tx";
+      const isUnknownOutcome =
+        proveReply.recoveryAction === "warn_unknown_outcome";
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txProved",
+          content: isUnknownOutcome
+            ? renderUnknownOutcomeNotice({
+                message: proveReply.error,
+                senderAddress: sender,
+              })
+            : proveReply.error,
+          status: isRetryableSameTx || isUnknownOutcome ? "warning" : "error",
+        },
+      });
+      log.error("mint_nft_prove_failed", { message: proveReply.error });
+      return {
+        success: false,
+        error: proveReply.error,
+        signedByUser: true,
+        rateLimitedLocally: proveReply.rateLimitedLocally,
+        recoveryAction: proveReply.recoveryAction,
+        ...(isRetryableSameTx ? { retrySignedPayload: signedPayload } : {}),
+      };
+    }
 
     return {
       success: true,
-      jobId,
+      jobId: proveReply.jobId,
       collectionAddress: reply.collectionAddress,
+      nftAddress: reply.nftAddress,
       privateMetadata: reply.privateMetadata,
       metadataFileName: reply.metadataFileName,
-      privateKeys: reply.privateKeys,
-      keysFileName: reply.keysFileName,
-      storage: reply.storage,
-      metadataRoot: reply.metadataRoot,
-      nftAddress: reply.nftAddress,
+      encryptedKeysJson: backupOutcome.encryptedKeysJson,
+      keysFileName: backupOutcome.keysFileName,
     };
-  } catch (error: any) {
-    console.error("mint: Error in deployToken", error);
-    log.error("mint: deployToken: Error while deploying token", { error });
+  } catch (error: unknown) {
+    if (signedPayload) {
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txProved",
+          content: renderUnknownOutcomeNotice({
+            message: LOST_OUTCOME_WARNING,
+            senderAddress: sender,
+          }),
+          status: "warning",
+        },
+      });
+      log.error("mint_nft_post_sign_exception", {
+        message: LOST_OUTCOME_WARNING,
+      });
+      return {
+        success: false,
+        error: LOST_OUTCOME_WARNING,
+        signedByUser: true,
+        recoveryAction: "retry_same_signed_tx",
+        retrySignedPayload: signedPayload,
+      };
+    }
+    const errorMsg =
+      error instanceof Error ? error.message : "Unexpected error during launch.";
+    log.error("mint_nft_unexpected_error", { message: errorMsg });
     updateTimelineItem({
       groupId,
-      update: {
-        lineId: "error",
-        content: String(error?.message ?? "Unknown error"),
-        status: "error",
-      },
+      update: { lineId: "error", content: errorMsg, status: "error" },
     });
     return {
       success: false,
-      error: "Error while deploying token",
+      error: errorMsg,
+      signedByUser: false,
     };
   }
 }

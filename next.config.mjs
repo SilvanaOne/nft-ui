@@ -1,29 +1,45 @@
-import { withLogtail } from "@logtail/next";
-
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  experimental: {
-    serverActions: {
-      bodySizeLimit: "5mb",
-    },
+  env: {
+    NEXT_PUBLIC_GIT_COMMIT: process.env.NEXT_PUBLIC_GIT_COMMIT ?? "",
   },
   images: {
     remotePatterns: [
       {
         protocol: "https",
-        hostname: "oaidalleapiprodscus.blob.core.windows.net",
+        hostname: "gateway.pinata.cloud",
         port: "",
-        pathname: "/**",
-      },
-      {
-        protocol: "https",
-        hostname: "*",
-        port: "",
-        pathname: "/**",
+        pathname: "/ipfs/**",
       },
     ],
+  },
+  async headers() {
+    return [
+      {
+        source: "/:path*",
+        headers: [
+          {
+            key: "Content-Security-Policy",
+            value:
+              "frame-ancestors 'none'; object-src 'none'; base-uri 'self'",
+          },
+          {
+            key: "X-Frame-Options",
+            value: "DENY",
+          },
+          {
+            key: "X-Content-Type-Options",
+            value: "nosniff",
+          },
+          {
+            key: "Referrer-Policy",
+            value: "strict-origin-when-cross-origin",
+          },
+        ],
+      },
+    ];
   },
   reactStrictMode: true,
 };
 
-export default withLogtail(nextConfig);
+export default nextConfig;

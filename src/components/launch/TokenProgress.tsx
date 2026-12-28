@@ -1,24 +1,47 @@
 "use client";
 
-import { TokenPreview, TokenPreviewProps } from "./TokenPreview";
-import { TimeLine, TimeLineProps } from "@/components/timeline/TimeLine";
-import { motion } from "framer-motion";
+import { Download, RefreshCw, RotateCcw } from "lucide-react";
 import Image from "next/image";
+import { triggerTextDownload } from "@/components/launch/KeyBackupDialog";
+import { TimeLine, type TimeLineProps } from "@/components/timeline/TimeLine";
+import { Button } from "@/components/ui/button";
+import type { LaunchBackupArtifacts } from "@/context/launch";
+import { TokenPreview, type TokenPreviewProps } from "./TokenPreview";
 
 export interface TokenProgressProps extends TimeLineProps, TokenPreviewProps {
   caption: string;
+  backupArtifacts?: LaunchBackupArtifacts;
+  isCompleted?: boolean;
+  canRetryFresh?: boolean;
+  canRetrySameSignedTx?: boolean;
+  waitingJobId?: string | null;
+  isActionBusy?: boolean;
+  onRetrySameSignedTx?: () => void;
+  onCheckJobAgain?: () => void;
+  onTryAgainFresh?: () => void;
+  onCreateAnother?: () => void;
 }
 
 export function TokenProgress({
+  mintType,
+  collectionAddress,
   tokenAddress,
   items,
   image,
-  likes,
+  imageFile,
   name,
   symbol,
-  totalSupply,
-  isLiked,
   caption,
+  backupArtifacts,
+  isCompleted = false,
+  canRetryFresh = false,
+  canRetrySameSignedTx = false,
+  waitingJobId = null,
+  isActionBusy = false,
+  onRetrySameSignedTx,
+  onCheckJobAgain,
+  onTryAgainFresh,
+  onCreateAnother,
 }: TokenProgressProps) {
   return (
     <section className="relative py-24">
@@ -28,61 +51,125 @@ export function TokenProgress({
           height={789}
           src="/img/gradient_light.jpg"
           priority
-          alt="gradient"
-          className="h-full w-full"
+          alt=""
+          className="h-full w-full object-cover"
         />
       </picture>
-      <div className="container">
-        <div className="flex items-center justify-center space-x-4 text-jacarta-700 dark:text-white">
-          <AnimatedRocket />
-          <h1 className="py-16 text-center font-display text-4xl font-medium text-jacarta-700 dark:text-white">
-            {caption}
-          </h1>
-          <AnimatedRocket />
-        </div>
+      <div className="container px-4 sm:px-6">
+        <h1 className="py-10 text-center font-display text-3xl font-medium text-jacarta-700 dark:text-white sm:py-14 sm:text-4xl">
+          {caption}
+        </h1>
 
-        <div className="lg:flex">
-          {/* Timeline */}
-          <TimeLine items={items} />
+        <div className="lg:flex lg:items-start">
+          <div className="mb-10 basis-8/12 lg:mb-0 lg:pr-10">
+            <TimeLine items={items} headingLevel="h2" />
 
-          {/* Token Preview */}
-          <aside className="basis-4/12 lg:pl-5">
+            {/* Recovery, backup re-download, and completion controls */}
+            <div className="mt-6 flex flex-wrap items-center gap-3">
+              {backupArtifacts?.encryptedKeysJson &&
+                backupArtifacts.keysFileName && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      if (
+                        backupArtifacts.encryptedKeysJson &&
+                        backupArtifacts.keysFileName
+                      ) {
+                        triggerTextDownload(
+                          backupArtifacts.keysFileName,
+                          backupArtifacts.encryptedKeysJson
+                        );
+                      }
+                    }}
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    Download encrypted keys again
+                  </Button>
+                )}
+
+              {backupArtifacts?.privateMetadata &&
+                backupArtifacts.metadataFileName && (
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => {
+                      if (
+                        backupArtifacts.privateMetadata &&
+                        backupArtifacts.metadataFileName
+                      ) {
+                        triggerTextDownload(
+                          backupArtifacts.metadataFileName,
+                          backupArtifacts.privateMetadata
+                        );
+                      }
+                    }}
+                  >
+                    <Download className="h-4 w-4" aria-hidden="true" />
+                    Download metadata JSON
+                  </Button>
+                )}
+
+              {canRetrySameSignedTx && onRetrySameSignedTx && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={isActionBusy}
+                  onClick={onRetrySameSignedTx}
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  Retry submitting the same signed transaction
+                </Button>
+              )}
+
+              {waitingJobId && onCheckJobAgain && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  disabled={isActionBusy}
+                  onClick={onCheckJobAgain}
+                >
+                  <RefreshCw className="h-4 w-4" aria-hidden="true" />
+                  Check again
+                </Button>
+              )}
+
+              {canRetryFresh && onTryAgainFresh && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={onTryAgainFresh}
+                >
+                  <RotateCcw className="h-4 w-4" aria-hidden="true" />
+                  Try again
+                </Button>
+              )}
+
+              {isCompleted && onCreateAnother && (
+                <Button
+                  variant="primary"
+                  size="sm"
+                  onClick={onCreateAnother}
+                >
+                  Create another
+                </Button>
+              )}
+            </div>
+          </div>
+
+          <aside className="mt-8 basis-4/12 lg:mt-0 lg:pl-5">
             <TokenPreview
+              mintType={mintType}
+              collectionAddress={collectionAddress}
               tokenAddress={tokenAddress}
               image={image}
-              likes={likes}
+              imageFile={imageFile}
               name={name}
               symbol={symbol}
-              totalSupply={totalSupply}
-              isLiked={isLiked}
             />
           </aside>
         </div>
       </div>
     </section>
-  );
-}
-
-function AnimatedRocket() {
-  return (
-    <motion.svg
-      xmlns="http://www.w3.org/2000/svg"
-      width="24"
-      height="24"
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      initial={{ y: 0 }}
-      animate={{ y: [-2, 2, -2] }}
-      transition={{ repeat: Infinity, duration: 2, ease: "easeInOut" }}
-    >
-      <path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z" />
-      <path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z" />
-      <path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0" />
-      <path d="M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5" />
-    </motion.svg>
   );
 }

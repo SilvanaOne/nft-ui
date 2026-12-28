@@ -1,11 +1,10 @@
-"use server";
-import { LaunchNftData, LaunchCollectionData, NftPermissions } from "./token";
+import type { CmsnftData } from "@silvana-one/api";
+import type { LaunchCollectionData } from "./token.ts";
+import { isValidMinaAddress, toSafeHttpsUrl } from "./validation.ts";
 
-import { CmsnftData } from "@silvana-one/api";
-
-export async function cmsStoreNFT(params: {
+export function cmsStoreNFT(params: {
   data: LaunchCollectionData;
-}): Promise<
+}):
   | {
       success: true;
       nft: CmsnftData;
@@ -13,43 +12,98 @@ export async function cmsStoreNFT(params: {
   | {
       success: false;
       error: string;
-    }
-> {
+    } {
   const { data } = params;
   if (data.mintType !== "nft") {
     return {
       success: false,
-      error: "Invalid mint type, please deploy as a collection first",
+      error: "Invalid mint type, please deploy as a collection first.",
     };
   }
-  if (data.imageURL === undefined) {
+  const safeImage = toSafeHttpsUrl(data.imageURL);
+  if (!safeImage) {
     return {
       success: false,
-      error: "Image URL is required",
+      error: "A valid HTTPS image URL is required.",
     };
   }
-  if (data.collectionAddress === undefined) {
+  if (!isValidMinaAddress(data.collectionAddress)) {
     return {
       success: false,
-      error: "Collection address is required",
+      error: "A valid collection address is required.",
     };
   }
 
-  const nft: LaunchNftData = {
-    ...data,
-    mintType: "nft",
-    collectionAddress: data.collectionAddress as string,
-    imageURL: data.imageURL as string,
-    nftPermissions: data.nftPermissions as NftPermissions,
-  };
-  console.log("nft", nft);
+  // Construct a plain serializable object (no class instances for React 19 / Next.js 16 Server Actions)
+  const nftPerms = data.nftPermissions;
+  const plainNftData = nftPerms
+    ? {
+        ...(nftPerms.owner !== undefined ? { owner: nftPerms.owner } : {}),
+        ...(nftPerms.id !== undefined && nftPerms.id !== ""
+          ? { id: String(nftPerms.id) }
+          : {}),
+        ...(nftPerms.canChangeOwnerByProof !== undefined
+          ? { canChangeOwnerByProof: Boolean(nftPerms.canChangeOwnerByProof) }
+          : {}),
+        ...(nftPerms.canTransfer !== undefined
+          ? { canTransfer: Boolean(nftPerms.canTransfer) }
+          : {}),
+        ...(nftPerms.canApprove !== undefined
+          ? { canApprove: Boolean(nftPerms.canApprove) }
+          : {}),
+        ...(nftPerms.canChangeMetadata !== undefined
+          ? { canChangeMetadata: Boolean(nftPerms.canChangeMetadata) }
+          : {}),
+        ...(nftPerms.canChangeStorage !== undefined
+          ? { canChangeStorage: Boolean(nftPerms.canChangeStorage) }
+          : {}),
+        ...(nftPerms.canChangeName !== undefined
+          ? { canChangeName: Boolean(nftPerms.canChangeName) }
+          : {}),
+        ...(nftPerms.canChangeMetadataVerificationKeyHash !== undefined
+          ? {
+              canChangeMetadataVerificationKeyHash: Boolean(
+                nftPerms.canChangeMetadataVerificationKeyHash
+              ),
+            }
+          : {}),
+        ...(nftPerms.canPause !== undefined
+          ? { canPause: Boolean(nftPerms.canPause) }
+          : {}),
+        ...(nftPerms.isPaused !== undefined
+          ? { isPaused: Boolean(nftPerms.isPaused) }
+          : {}),
+        ...(nftPerms.requireOwnerAuthorizationToUpgrade !== undefined
+          ? {
+              requireOwnerAuthorizationToUpgrade: Boolean(
+                nftPerms.requireOwnerAuthorizationToUpgrade
+              ),
+            }
+          : {}),
+        ...(nftPerms.metadataVerificationKeyHash !== undefined
+          ? {
+              metadataVerificationKeyHash:
+                nftPerms.metadataVerificationKeyHash,
+            }
+          : {}),
+      }
+    : undefined;
+
   const cmsNft: CmsnftData = {
-    ...{ ...nft, mintType: undefined, adminAddress: undefined },
-    traits: nft.traits.map((trait) => ({
-      ...trait,
+    collectionAddress: data.collectionAddress,
+    symbol: data.symbol,
+    name: data.name,
+    ...(data.description ? { description: data.description } : {}),
+    imageURL: safeImage,
+    traits: data.traits.map((trait) => ({
+      key: trait.key,
+      value: trait.value,
+      isPrivate: Boolean(trait.isPrivate),
       type: "string",
     })),
+    ...(plainNftData ? { nftData: plainNftData } : {}),
   };
+
   return {
     success: true,
     nft: cmsNft,

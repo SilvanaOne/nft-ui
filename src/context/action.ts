@@ -1,18 +1,16 @@
-import { createStore, StoreApi } from "zustand/vanilla";
+import { type StoreApi, createStore } from "zustand/vanilla";
+import type { SignedActionPayload } from "@/components/nft/lib/build";
 import {
-  TimeLineItem,
-  TimelineGroup,
-  TimelineGroupDated,
+  type TimeLineItem,
+  type TimelineGroup,
+  type TimelineGroupDated,
+  type TimelineItemStatus,
   addTimelineGroup,
+  deleteTimelineGroup,
   updateTimelineGroup,
   updateTimelineItem,
-  deleteTimelineGroup,
-  TimelineItemStatus,
 } from "@/components/timeline/TimeLine";
-import { TokenActionData } from "@/lib/token";
-import { debug } from "@/lib/debug";
-const DEBUG = debug();
-import { log } from "@/lib/log";
+import type { TokenActionData } from "@/lib/token";
 
 type TabId = string;
 type TokenAddress = string;
@@ -32,6 +30,17 @@ export interface TokenActionFormData {
 
 export type TokenActionStatistics = { [key in TimelineItemStatus]: number };
 
+export interface ActionRecoveryMeta {
+  canRetryFresh: boolean;
+  isCompleted: boolean;
+  isInFlight: boolean;
+  updatedPriceRaw: string | null;
+  retrySignedPayload: SignedActionPayload | null;
+  hasRetriedSigned: boolean;
+  waitingJob: { jobId: string; groupId: string } | null;
+  senderAddress: string | null;
+}
+
 export interface TransactionTokenState extends ActionTab {
   tokenAddress: TokenAddress;
   collectionAddress: string;
@@ -42,6 +51,7 @@ export interface TransactionTokenState extends ActionTab {
   isProcessing: boolean;
   statistics: TokenActionStatistics;
   isErrorNow: boolean;
+  recovery: ActionRecoveryMeta;
 }
 
 export interface SetFormDataAction extends ActionTab {
@@ -70,25 +80,45 @@ export interface SetProcessingAction extends ActionTab {
   isProcessing: boolean;
 }
 
+export interface PatchRecoveryAction extends ActionTab {
+  patch: Partial<ActionRecoveryMeta>;
+}
+
+function defaultRecoveryMeta(): ActionRecoveryMeta {
+  return {
+    canRetryFresh: false,
+    isCompleted: false,
+    isInFlight: false,
+    updatedPriceRaw: null,
+    retrySignedPayload: null,
+    hasRetriedSigned: false,
+    waitingJob: null,
+    senderAddress: null,
+  };
+}
+
 function calculateStatistics(timelineItems: TimelineGroup[] = []): {
   statistics: TokenActionStatistics;
   isErrorNow: boolean;
 } {
   const items = timelineItems.filter((item) => item.groupId.startsWith("tx"));
-  const newStatistics = {
+  const newStatistics: TokenActionStatistics = {
     success: 0,
     error: 0,
     waiting: 0,
+    warning: 0,
   };
-  items.forEach((item) => {
+  for (const item of items) {
     if (item.status === "success") {
-      newStatistics.success++;
+      newStatistics.success += 1;
     } else if (item.status === "error") {
-      newStatistics.error++;
+      newStatistics.error += 1;
     } else if (item.status === "waiting") {
-      newStatistics.waiting++;
+      newStatistics.waiting += 1;
+    } else if (item.status === "warning") {
+      newStatistics.warning += 1;
     }
-  });
+  }
   return { statistics: newStatistics, isErrorNow: newStatistics.error > 0 };
 }
 
@@ -102,17 +132,6 @@ type TransactionStates = {
   };
 };
 
-export interface TransactionTokenStore {
-  transactionStates: TransactionStates;
-  setTokenData: (payload: TransactionTokenState) => void;
-  setFormData: (payload: SetFormDataAction) => void;
-  addTimelineGroup: (payload: AddTimelineGroupAction) => void;
-  updateTimelineGroup: (payload: UpdateTimelineGroupAction) => void;
-  updateTimelineItem: (payload: UpdateTimelineItemAction) => void;
-  deleteTimelineGroup: (payload: DeleteTimelineGroupAction) => void;
-  setIsProcessing: (payload: SetProcessingAction) => void;
-}
-
 export type TransactionActions = {
   setTokenData: (payload: TransactionTokenState) => void;
   setFormData: (payload: SetFormDataAction) => void;
@@ -121,223 +140,160 @@ export type TransactionActions = {
   updateTimelineItem: (payload: UpdateTimelineItemAction) => void;
   deleteTimelineGroup: (payload: DeleteTimelineGroupAction) => void;
   setIsProcessing: (payload: SetProcessingAction) => void;
+  patchRecovery: (payload: PatchRecoveryAction) => void;
+  resetTab: (payload: ActionTab) => void;
 };
 
 export type TransactionStore = TransactionStates & TransactionActions;
 
 export const defaultInitState: TransactionStates = { transactionStates: {} };
-export let transactionStore: StoreApi<TransactionStore> | null = null;
+
+export function emptyTabState(tab: ActionTab): TransactionTokenState {
+  return {
+    tokenAddress: tab.tokenAddress,
+    collectionAddress: tab.collectionAddress,
+    tab: tab.tab,
+    timelineItems: [],
+    formData: { addresses: [] },
+    tokenData: {
+      nftName: "",
+      collectionName: "",
+      nftAddress: tab.tokenAddress,
+      collectionAddress: tab.collectionAddress,
+      txs: [],
+    },
+    isProcessing: false,
+    statistics: { success: 0, error: 0, waiting: 0, warning: 0 },
+    isErrorNow: false,
+    recovery: defaultRecoveryMeta(),
+  };
+}
+
+function updateTabState(
+  state: TransactionStates,
+  tab: ActionTab,
+  updater: (current: TransactionTokenState) => TransactionTokenState
+): TransactionStates {
+  const collectionBucket = state.transactionStates[tab.collectionAddress] ?? {};
+  const tokenBucket = collectionBucket[tab.tokenAddress] ?? {};
+  const current = tokenBucket[tab.tab] ?? emptyTabState(tab);
+  const nextTab = updater(current);
+  return {
+    transactionStates: {
+      ...state.transactionStates,
+      [tab.collectionAddress]: {
+        ...collectionBucket,
+        [tab.tokenAddress]: {
+          ...tokenBucket,
+          [tab.tab]: nextTab,
+        },
+      },
+    },
+  };
+}
 
 export const createTransactionStore = (
   initState: TransactionStates = defaultInitState
-) => {
-  if (transactionStore) {
-    return transactionStore;
-  }
-  transactionStore = createStore<TransactionStore>()((set) => ({
+): StoreApi<TransactionStore> =>
+  createStore<TransactionStore>()((set) => ({
     ...initState,
-    setTokenData: (payload: TransactionTokenState) =>
-      set((state) => ({
-        transactionStates: {
-          ...state.transactionStates,
-          [payload.collectionAddress]: {
-            ...(state.transactionStates[payload.collectionAddress] ?? {}),
-            [payload.tokenAddress]: {
-              ...(state.transactionStates[payload.collectionAddress]?.[
-                payload.tokenAddress
-              ] ?? {}),
-              [payload.tab]: payload,
-            },
+    setTokenData: (payload) =>
+      set((state) => updateTabState(state, payload, () => payload)),
+    setFormData: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => ({
+          ...current,
+          formData: payload.formData,
+        }))
+      ),
+    addTimelineGroup: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => {
+          const updatedItems = addTimelineGroup({
+            item: payload.timelineGroup,
+            items: current.timelineItems,
+          });
+          const { statistics, isErrorNow } = calculateStatistics(updatedItems);
+          return {
+            ...current,
+            timelineItems: updatedItems,
+            statistics,
+            isErrorNow,
+          };
+        })
+      ),
+    updateTimelineGroup: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => {
+          const updatedItems = updateTimelineGroup({
+            groupId: payload.groupId,
+            update: payload.update,
+            items: current.timelineItems,
+          });
+          const { statistics, isErrorNow } = calculateStatistics(updatedItems);
+          return {
+            ...current,
+            timelineItems: updatedItems,
+            statistics,
+            isErrorNow,
+          };
+        })
+      ),
+    updateTimelineItem: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => {
+          const updatedItems = updateTimelineItem({
+            items: current.timelineItems,
+            groupId: payload.groupId,
+            update: payload.update,
+          });
+          const { statistics, isErrorNow } = calculateStatistics(updatedItems);
+          return {
+            ...current,
+            timelineItems: updatedItems,
+            statistics,
+            isErrorNow,
+          };
+        })
+      ),
+    deleteTimelineGroup: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => {
+          const updatedItems = deleteTimelineGroup({
+            groupId: payload.groupId,
+            items: current.timelineItems,
+          });
+          const { statistics, isErrorNow } = calculateStatistics(updatedItems);
+          return {
+            ...current,
+            timelineItems: updatedItems,
+            statistics,
+            isErrorNow,
+          };
+        })
+      ),
+    setIsProcessing: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => ({
+          ...current,
+          isProcessing: payload.isProcessing,
+        }))
+      ),
+    patchRecovery: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => ({
+          ...current,
+          recovery: {
+            ...current.recovery,
+            ...payload.patch,
           },
-        },
-      })),
-    setFormData: (payload: SetFormDataAction) =>
-      set((state) => ({
-        transactionStates: {
-          ...state.transactionStates,
-          [payload.collectionAddress]: {
-            ...(state.transactionStates[payload.collectionAddress] ?? {}),
-            [payload.tokenAddress]: {
-              ...(state.transactionStates[payload.collectionAddress]?.[
-                payload.tokenAddress
-              ] ?? {}),
-              [payload.tab]: {
-                ...(state.transactionStates[payload.collectionAddress]?.[
-                  payload.tokenAddress
-                ]?.[payload.tab] ?? {}),
-                formData: payload.formData,
-              },
-            },
-          },
-        },
-      })),
-    addTimelineGroup: (payload: AddTimelineGroupAction) =>
-      set((state) => {
-        const oldState = state.transactionStates;
-        const currentItems =
-          oldState[payload.collectionAddress]?.[payload.tokenAddress]?.[
-            payload.tab
-          ]?.timelineItems || [];
-        const updatedItems = addTimelineGroup({
-          item: payload.timelineGroup,
-          items: currentItems,
-        });
-        const newState = {
-          transactionStates: {
-            ...state.transactionStates,
-            [payload.collectionAddress]: {
-              ...state.transactionStates[payload.collectionAddress],
-              [payload.tokenAddress]: {
-                ...state.transactionStates[payload.collectionAddress]?.[
-                  payload.tokenAddress
-                ],
-                [payload.tab]: {
-                  ...state.transactionStates[payload.collectionAddress]?.[
-                    payload.tokenAddress
-                  ]?.[payload.tab],
-                  timelineItems: updatedItems,
-                },
-              },
-            },
-          },
-        };
-        const { statistics, isErrorNow } = calculateStatistics(updatedItems);
-        newState.transactionStates[payload.collectionAddress][
-          payload.tokenAddress
-        ][payload.tab].statistics = statistics;
-        newState.transactionStates[payload.collectionAddress][
-          payload.tokenAddress
-        ][payload.tab].isErrorNow = isErrorNow;
-        return newState;
-      }),
-    updateTimelineGroup: (payload: UpdateTimelineGroupAction) =>
-      set((state) => {
-        const currentItems =
-          state.transactionStates[payload.collectionAddress]?.[
-            payload.tokenAddress
-          ]?.[payload.tab]?.timelineItems || [];
-        const updatedItems = updateTimelineGroup({
-          groupId: payload.groupId,
-          update: payload.update,
-          items: currentItems,
-        });
-        return {
-          transactionStates: {
-            ...state.transactionStates,
-            [payload.collectionAddress]: {
-              ...state.transactionStates[payload.collectionAddress],
-              [payload.tokenAddress]: {
-                ...state.transactionStates[payload.collectionAddress]?.[
-                  payload.tokenAddress
-                ],
-                [payload.tab]: {
-                  ...state.transactionStates[payload.collectionAddress]?.[
-                    payload.tokenAddress
-                  ]?.[payload.tab],
-                  timelineItems: updatedItems,
-                },
-              },
-            },
-          },
-        };
-      }),
-    updateTimelineItem: (payload: UpdateTimelineItemAction) =>
-      set((state) => {
-        const currentItems =
-          state.transactionStates[payload.collectionAddress]?.[
-            payload.tokenAddress
-          ]?.[payload.tab]?.timelineItems || [];
-        const updatedItems = updateTimelineItem({
-          items: currentItems,
-          groupId: payload.groupId,
-          update: payload.update,
-        });
-        const newState = {
-          transactionStates: {
-            ...state.transactionStates,
-            [payload.collectionAddress]: {
-              ...(state.transactionStates[payload.collectionAddress] ?? {}),
-              [payload.tokenAddress]: {
-                ...(state.transactionStates[payload.collectionAddress]?.[
-                  payload.tokenAddress
-                ] ?? {}),
-                [payload.tab]: {
-                  ...state.transactionStates[payload.collectionAddress]?.[
-                    payload.tokenAddress
-                  ]?.[payload.tab],
-                  timelineItems: updatedItems,
-                },
-              },
-            },
-          },
-        };
-        const { statistics, isErrorNow } = calculateStatistics(updatedItems);
-        newState.transactionStates[payload.collectionAddress][
-          payload.tokenAddress
-        ][payload.tab].statistics = statistics;
-        newState.transactionStates[payload.collectionAddress][
-          payload.tokenAddress
-        ][payload.tab].isErrorNow = isErrorNow;
-        return newState;
-      }),
-    deleteTimelineGroup: (payload: DeleteTimelineGroupAction) =>
-      set((state) => {
-        const currentItems =
-          state.transactionStates[payload.collectionAddress]?.[
-            payload.tokenAddress
-          ]?.[payload.tab]?.timelineItems || [];
-        const updatedItems = deleteTimelineGroup({
-          groupId: payload.groupId,
-          items: currentItems,
-        });
-        const newState = {
-          transactionStates: {
-            ...state.transactionStates,
-            [payload.collectionAddress]: {
-              ...(state.transactionStates[payload.collectionAddress] ?? {}),
-              [payload.tokenAddress]: {
-                ...(state.transactionStates[payload.collectionAddress]?.[
-                  payload.tokenAddress
-                ] ?? {}),
-                [payload.tab]: {
-                  ...(state.transactionStates[payload.collectionAddress]?.[
-                    payload.tokenAddress
-                  ]?.[payload.tab] ?? {}),
-                  timelineItems: updatedItems,
-                },
-              },
-            },
-          },
-        };
-        const { statistics, isErrorNow } = calculateStatistics(updatedItems);
-        newState.transactionStates[payload.collectionAddress][
-          payload.tokenAddress
-        ][payload.tab].statistics = statistics;
-        newState.transactionStates[payload.collectionAddress][
-          payload.tokenAddress
-        ][payload.tab].isErrorNow = isErrorNow;
-        return newState;
-      }),
-    setIsProcessing: (payload: SetProcessingAction) =>
-      set((state) => ({
-        transactionStates: {
-          ...state.transactionStates,
-          [payload.collectionAddress]: {
-            ...(state.transactionStates[payload.collectionAddress] ?? {}),
-            [payload.tokenAddress]: {
-              ...(state.transactionStates[payload.collectionAddress]?.[
-                payload.tokenAddress
-              ] ?? {}),
-              [payload.tab]: {
-                ...state.transactionStates[payload.collectionAddress]?.[
-                  payload.tokenAddress
-                ]?.[payload.tab],
-                isProcessing: payload.isProcessing,
-              },
-            },
-          },
-        },
-      })),
+        }))
+      ),
+    resetTab: (payload) =>
+      set((state) =>
+        updateTabState(state, payload, (current) => ({
+          ...emptyTabState(payload),
+          formData: current.formData,
+        }))
+      ),
   }));
-  return transactionStore;
-};

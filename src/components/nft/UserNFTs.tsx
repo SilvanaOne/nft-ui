@@ -1,125 +1,138 @@
+"use client";
+
+import type { NftInfo, TransactionData } from "@silvana-one/api";
+import { Activity, Grid } from "lucide-react";
 import Image from "next/image";
-import type { CollectionInfo, NftInfo, TransactionData } from "@silvana-one/api";
 import TokenList from "@/components/home/TokenList";
-import { Loading } from "./Loading";
+import { Button } from "@/components/ui/button";
+import {
+  NftCardSkeletonGrid,
+  TableRowsSkeleton,
+} from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Transactions } from "./Transactions";
-import { getChain } from "@/lib/chain";
-const chain = getChain();
-// import Charts from "./Charts";
-// import Items from "./Items";
-// import Records from "./Records";
+
+export interface UserNftsProps {
+  items: NftInfo[];
+  itemsLoading?: boolean;
+  itemsError?: string;
+  itemsTruncated?: boolean;
+  onRetryItems?: () => void;
+  transactions?: TransactionData[];
+  transactionsLoading?: boolean;
+  transactionsError?: string;
+  transactionsWarning?: string;
+  onRetryTransactions?: () => void;
+}
 
 export default function UserNfts({
   items,
+  itemsLoading = false,
+  itemsError,
+  itemsTruncated = false,
+  onRetryItems,
   transactions,
-}: {
-  items: NftInfo[];
-  transactions?: TransactionData[];
-}) {
-  console.log("UserNfts items", items.length);
+  transactionsLoading = false,
+  transactionsError,
+  transactionsWarning,
+  onRetryTransactions,
+}: UserNftsProps) {
   return (
-    <section className="relative">
+    <section className="relative py-12">
       <picture className="pointer-events-none absolute inset-0 -z-10 dark:hidden">
         <Image
           width={1920}
           height={789}
           src="/img/gradient_light.jpg"
-          alt="gradient"
-          className="h-full w-full"
+          alt=""
+          className="h-full w-full object-cover"
         />
       </picture>
       <div className="container">
-        {/* Tabs Nav */}
-        <ul
-          className="nav nav-tabs flex items-center justify-center border-b border-jacarta-100 dark:border-jacarta-600"
-          role="tablist"
-        >
-          <li className="nav-item" role="presentation">
-            <button
-              className="nav-link active relative flex items-center whitespace-nowrap py-3 px-6 text-jacarta-400 hover:text-jacarta-700 dark:hover:text-white"
-              id="items-tab"
-              data-bs-toggle="tab"
-              data-bs-target="#items"
-              type="button"
-              role="tab"
-              aria-controls="items"
-              aria-selected="true"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="mr-1 h-5 w-5 fill-current"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M13 21V11h8v10h-8zM3 13V3h8v10H3zm6-2V5H5v6h4zM3 21v-6h8v6H3zm2-2h4v-2H5v2zm10 0h4v-6h-4v6zM13 3h8v6h-8V3zm2 2v2h4V5h-4z" />
-              </svg>
-              <span className="font-display text-base font-medium">
-                User NFTs
-              </span>
-            </button>
-          </li>
-          <li className="nav-item" role="presentation">
-            <button
-              className="nav-link relative flex items-center whitespace-nowrap py-3 px-6 text-jacarta-400 hover:text-jacarta-700 dark:hover:text-white"
-              id="activity-tab"
-              data-bs-toggle="tab"
-              data-bs-target="#activity"
-              type="button"
-              role="tab"
-              aria-controls="activity"
-              aria-selected="false"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="mr-1 h-5 w-5 fill-current"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M4 5v14h16V5H4zM3 3h18a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm11.793 6.793L13 8h5v5l-1.793-1.793-3.864 3.864-2.121-2.121-2.829 2.828-1.414-1.414 4.243-4.243 2.121 2.122 2.45-2.45z" />
-              </svg>
-              <span className="font-display text-base font-medium">
-                Activity
-              </span>
-            </button>
-          </li>
-        </ul>
+        <Tabs defaultValue="items">
+          <TabsList className="justify-center">
+            <TabsTrigger value="items">
+              <Grid className="h-4 w-4" aria-hidden="true" />
+              <span>User NFTs</span>
+            </TabsTrigger>
+            <TabsTrigger value="activity">
+              <Activity className="h-4 w-4" aria-hidden="true" />
+              <span>Activity</span>
+            </TabsTrigger>
+          </TabsList>
 
-        <div className="tab-content">
-          {/* Items Tab */}
-          <div
-            className="tab-pane fade show active"
-            id="items"
-            role="tabpanel"
-            aria-labelledby="items-tab"
-          >
-            <TokenList
-              title={undefined}
-              showIcon={false}
-              hideSidebar={true}
-              nfts={items}
-              key="user-details-nft-list"
-            />
-          </div>
-          {/* end items tab */}
+          <TabsContent value="items">
+            <div aria-live="polite">
+              {itemsTruncated && !itemsLoading && !itemsError && (
+                <div className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100">
+                  Showing the first {items.length} NFTs for this collector.
+                </div>
+              )}
+              {itemsLoading ? (
+                <NftCardSkeletonGrid count={4} />
+              ) : itemsError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red/30 bg-red/10 p-4 text-sm text-jacarta-700 dark:text-white"
+                >
+                  <span>{itemsError}</span>
+                  {onRetryItems && (
+                    <Button variant="secondary" size="sm" onClick={onRetryItems}>
+                      Retry
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <TokenList
+                  title={undefined}
+                  hideSidebar={true}
+                  nfts={items}
+                  key="user-details-nft-list"
+                />
+              )}
+            </div>
+          </TabsContent>
 
-          {/* Activity Tab */}
-          <div
-            className="tab-pane fade"
-            id="activity"
-            role="tabpanel"
-            aria-labelledby="activity-tab"
-          >
-            {transactions && chain !== "zeko:testnet" && (
-              <Transactions transactions={transactions} />
-            )}
-            {!transactions && chain !== "zeko:testnet" && <Loading />}
-          </div>
-          {/* end activity tab */}
-        </div>
+          <TabsContent value="activity">
+            <div aria-live="polite">
+              {transactionsWarning && !transactionsLoading && !transactionsError && (
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100">
+                  <span>{transactionsWarning}</span>
+                  {onRetryTransactions && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={onRetryTransactions}
+                    >
+                      Retry
+                    </Button>
+                  )}
+                </div>
+              )}
+              {transactionsLoading ? (
+                <TableRowsSkeleton rows={5} />
+              ) : transactionsError ? (
+                <div
+                  role="alert"
+                  className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red/30 bg-red/10 p-4 text-sm text-jacarta-700 dark:text-white"
+                >
+                  <span>{transactionsError}</span>
+                  {onRetryTransactions && (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={onRetryTransactions}
+                    >
+                      Retry
+                    </Button>
+                  )}
+                </div>
+              ) : (
+                <Transactions transactions={transactions ?? []} />
+              )}
+            </div>
+          </TabsContent>
+        </Tabs>
       </div>
     </section>
   );

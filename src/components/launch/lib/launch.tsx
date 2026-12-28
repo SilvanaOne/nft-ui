@@ -1,971 +1,447 @@
 "use client";
 
 import confetti from "canvas-confetti";
-import { LaunchCollectionData, MintAddressVerified } from "@/lib/token";
-import {
-  explorerAccountUrl,
-  explorerTokenUrl,
-  getChain,
-  getChainId,
-} from "@/lib/chain";
-import { getWalletInfo, connectWallet } from "@/lib/wallet";
-import { getSystemInfo } from "@/lib/system-info";
-import { debug } from "@/lib/debug";
-import { sleep } from "@/lib/sleep";
-import { mintNFT } from "./mint";
-import {
-  TimeLineItem,
-  TimelineGroup,
-  TimelineGroupStatus,
-  IsErrorFunction,
-  GetMintStatisticsFunction,
-} from "@/components/timeline/TimeLine";
-import {
-  messages,
-  LineId,
-  GroupId,
-  UpdateTimelineItemFunction,
-} from "./messages";
-import { waitForContractVerification, waitForProveJob } from "./mina-tx";
+import type {
+  KeyBackupOutcome,
+  KeyBackupRequest,
+} from "@/components/launch/KeyBackupDialog";
+import type { TimelineGroup } from "@/components/timeline/TimeLine";
+import type { LaunchBackupArtifacts } from "@/context/launch";
+import { explorerAccountUrl, getChain } from "@/lib/chain";
+import { ensureIpfsImageUrl } from "@/lib/ipfs-client";
 import { log } from "@/lib/log";
-import { LaunchNftCollectionStandardAdminParams } from "@silvana-one/api";
-import { pinImage, publicIpfsURL } from "@/lib/ipfs";
-const chain = getChain();
-const chainId = getChainId();
-const DEBUG = debug();
+import type { LaunchCollectionData } from "@/lib/token";
+import { toSafeHttpsUrl } from "@/lib/validation";
+import { connectWallet, getWalletInfo } from "@/lib/wallet";
+import {
+  type GroupId,
+  type UpdateTimelineItemFunction,
+  messages,
+} from "./messages";
+import {
+  type ProveWaitOutcome,
+  waitForContractVerification,
+  waitForProveJob,
+} from "./mina-tx";
+import { type SignedProvePayload, mintNFT } from "./mint";
 
-interface UpdateRequest {
-  groupId: string;
-  update: TimeLineItem;
+let activeConfettiTimer: ReturnType<typeof setInterval> | null = null;
+
+export function stopCelebration(): void {
+  if (activeConfettiTimer !== null) {
+    clearInterval(activeConfettiTimer);
+    activeConfettiTimer = null;
+  }
+  if (typeof window !== "undefined") {
+    confetti.reset();
+  }
 }
-let updateRequests: UpdateRequest[] = [];
-let processRequests = false;
 
-async function startProcessUpdateRequests(
-  updateTimeLineItemInternal: UpdateTimelineItemFunction
-) {
-  updateRequests = [];
-  processRequests = true;
-  while (processRequests) {
-    if (updateRequests.length > 0) {
-      const request = updateRequests.shift();
-      if (request) {
-        updateTimeLineItemInternal(request);
+export function celebrateSuccessIfAllowed(): void {
+  if (typeof window === "undefined") return;
+  if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    return;
+  }
+  if (activeConfettiTimer !== null) {
+    clearInterval(activeConfettiTimer);
+    activeConfettiTimer = null;
+  }
+  const end = Date.now() + 4000;
+  activeConfettiTimer = setInterval(() => {
+    if (Date.now() > end || document.visibilityState === "hidden") {
+      if (activeConfettiTimer !== null) {
+        clearInterval(activeConfettiTimer);
+        activeConfettiTimer = null;
       }
+      return;
     }
-    await sleep(1000);
-  }
+    void confetti({
+      particleCount: 40,
+      startVelocity: 25,
+      spread: 260,
+      origin: {
+        x: Math.random(),
+        y: Math.random() * 0.6,
+      },
+    });
+  }, 300);
 }
 
-export async function readFileAsync(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
+export async function finalizeProvedLaunch(params: {
+  jobId: string;
+  mintType: "collection" | "nft";
+  collectionAddress: string;
+  nftAddress: string;
+  senderAddress?: string;
+  updateTimelineItem: UpdateTimelineItemFunction;
+  setCollectionAddress: (addr: string) => void;
+  setTokenAddress: (addr: string) => void;
+  setIsCompleted: (done: boolean) => void;
+  setCanRetryFresh: (can: boolean) => void;
+  setWaitingJobId: (jobId: string | null) => void;
+}): Promise<ProveWaitOutcome> {
+  const {
+    jobId,
+    mintType,
+    collectionAddress,
+    nftAddress,
+    senderAddress,
+    updateTimelineItem,
+    setCollectionAddress,
+    setTokenAddress,
+    setIsCompleted,
+    setCanRetryFresh,
+    setWaitingJobId,
+  } = params;
 
-    reader.onload = () => {
-      if (reader.result) {
-        // Remove data:image/* prefix from base64 string
-        const base64 = reader.result.toString().split(",")[1];
-        resolve(base64);
-      } else {
-        reject(new Error("File reading failed"));
-      }
-    };
+  setCollectionAddress(collectionAddress);
+  setTokenAddress(mintType === "collection" ? collectionAddress : nftAddress);
 
-    reader.onerror = () => reject(new Error("File reading error"));
-
-    reader.readAsDataURL(file);
+  const displayAddress =
+    mintType === "collection" ? collectionAddress : nftAddress;
+  updateTimelineItem({
+    groupId: "deploy",
+    update: {
+      lineId: "tokenAddress",
+      content: (
+        <>
+          {mintType === "collection" ? "Collection" : "NFT"} address:{" "}
+          <a
+            href={`${explorerAccountUrl()}${encodeURIComponent(displayAddress)}`}
+            className="break-all font-mono text-xs text-accent hover:underline dark:text-accent-light"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            {displayAddress}
+          </a>
+        </>
+      ),
+      status: "success",
+    },
   });
-}
 
-async function stopProcessUpdateRequests() {
-  while (updateRequests.length > 0) {
-    await sleep(1000);
+  updateTimelineItem({
+    groupId: "deploy",
+    update: {
+      lineId: "txProved",
+      content:
+        "Proving transaction (this usually takes a few minutes)...",
+      status: "waiting",
+    },
+  });
+
+  const outcome = await waitForProveJob({
+    jobId,
+    groupId: "deploy",
+    updateTimelineItem,
+    type: "launch",
+    senderAddress,
+  });
+
+  if (outcome.status === "still_waiting") {
+    setWaitingJobId(outcome.jobId);
+    setCanRetryFresh(false);
+    return outcome;
   }
-  processRequests = false;
+
+  if (outcome.status === "failed") {
+    setWaitingJobId(null);
+    setCanRetryFresh(true);
+    return outcome;
+  }
+
+  if (outcome.status === "unknown_outcome") {
+    setWaitingJobId(null);
+    setCanRetryFresh(false);
+    return outcome;
+  }
+
+  setWaitingJobId(null);
+  await waitForContractVerification({
+    groupId: "deploy",
+    updateTimelineItem,
+    collectionAddress,
+    nftAddress: mintType === "nft" ? nftAddress : undefined,
+  });
+
+  setIsCompleted(true);
+  setCanRetryFresh(false);
+  celebrateSuccessIfAllowed();
+  return outcome;
 }
 
 export async function launchNFT(params: {
   data: LaunchCollectionData;
   addLog: (item: TimelineGroup) => void;
   updateTimelineItem: UpdateTimelineItemFunction;
-  isError: IsErrorFunction;
-  getMintStatistics: GetMintStatisticsFunction;
-  setTotalSupply: (totalSupply: number) => void;
-  setTokenAddress: (tokenAddress: string) => void;
-  setLikes: (likes: number) => void;
-  setIsLaunched: (isLaunched: boolean) => void;
-}) {
+  setCollectionAddress: (addr: string) => void;
+  setTokenAddress: (addr: string) => void;
+  setSenderAddress: (addr: string) => void;
+  setBackupArtifacts: (artifacts: LaunchBackupArtifacts) => void;
+  setIsCompleted: (done: boolean) => void;
+  setIsInFlight: (inFlight: boolean) => void;
+  setCanRetryFresh: (can: boolean) => void;
+  setWaitingJobId: (jobId: string | null) => void;
+  setRetrySignedPayload: (payload: SignedProvePayload | null) => void;
+  onImageUploaded?: (url: string) => void;
+  requestKeyBackup: (request: KeyBackupRequest) => Promise<KeyBackupOutcome>;
+}): Promise<void> {
   const {
     data,
     addLog,
-    updateTimelineItem: updateTimeLineItemInternal,
-    setTotalSupply,
+    updateTimelineItem,
+    setCollectionAddress,
     setTokenAddress,
-    setLikes,
-    isError,
-    getMintStatistics,
-    setIsLaunched,
+    setSenderAddress,
+    setBackupArtifacts,
+    setIsCompleted,
+    setIsInFlight,
+    setCanRetryFresh,
+    setWaitingJobId,
+    setRetrySignedPayload,
+    onImageUploaded,
+    requestKeyBackup,
   } = params;
-  const { image, imageURL, banner, bannerURL, mintType } = data;
-  let likes = 0;
-  log.info("launchNFT: starting", { data });
-  if (DEBUG) console.log("launchNFT: starting", { data });
 
-  startProcessUpdateRequests(updateTimeLineItemInternal);
+  const { name, image, imageURL, banner, bannerURL, adminAddress, mintType } =
+    data;
+  const chain = getChain();
 
-  function updateTimelineItem(params: {
-    groupId: string;
-    update: TimeLineItem;
-  }): void {
-    const { groupId, update } = params;
-    if (["privateKeysSaved", "txSigned"].includes(update.lineId))
-      updateTimeLineItemInternal({ groupId, update });
-    else updateRequests.push({ groupId, update });
-  }
-
-  let isMintedShown = false;
-  let isWaitingShown = false;
-  let isErrorShown = false;
-
-  // function showMintStatistics(tokensToMint: number): boolean {
-  //   const statistics = getMintStatistics();
-  //   if (DEBUG) console.log("Mint statistics:", statistics);
-  //   if (statistics.success > 0 || isMintedShown) {
-  //     updateTimelineItem({
-  //       groupId: "mint",
-  //       update: {
-  //         lineId: "minted",
-  //         content: `Minted tokens to ${statistics.success} addresses`,
-  //         status: statistics.success === tokensToMint ? "success" : "waiting",
-  //       },
-  //     });
-  //     isMintedShown = true;
-  //   }
-  //   if (statistics.error > 0 || isErrorShown) {
-  //     log.error("showMintStatistics: mint failed", {
-  //       statistics,
-  //       isErrorShown,
-  //     });
-  //     updateTimelineItem({
-  //       groupId: "mint",
-  //       update: {
-  //         lineId: "notMinted",
-  //         content: `Mint failed for ${statistics.error} addresses`,
-  //         status: "error",
-  //       },
-  //     });
-  //     updateTimelineItem({
-  //       groupId: "mint",
-  //       update: {
-  //         lineId: "error",
-  //         content: `Please make sure that you put right nonce in Auro wallet`,
-  //         status: "error",
-  //       },
-  //     });
-  //     isErrorShown = true;
-  //   }
-  //   if (statistics.waiting > 0 || isWaitingShown) {
-  //     updateTimelineItem({
-  //       groupId: "mint",
-  //       update: {
-  //         lineId: "waitToMint",
-  //         content:
-  //           statistics.waiting === 0
-  //             ? `Processed all mint transactions`
-  //             : `Processing mint transactions for ${statistics.waiting} addresses`,
-  //         status: statistics.waiting === 0 ? "success" : "waiting",
-  //       },
-  //     });
-  //     isWaitingShown = true;
-  //   }
-  //   return statistics.success === tokensToMint;
-  // }
-
+  setIsInFlight(true);
   try {
-    if (DEBUG) console.log("launchToken: minting NFT collection", { data });
     addLog({
-      groupId: "deploy",
+      groupId: "verify",
       status: "waiting",
-      title:
-        mintType === "collection" ? `Launching NFT collection` : `Minting NFT`,
-      successTitle:
-        mintType === "collection" ? `NFT collection launched` : `NFT minted`,
-      errorTitle:
-        mintType === "collection"
-          ? `Failed to launch NFT collection`
-          : `Failed to mint NFT`,
-      lines: [messages.txPrepared],
-      requiredForSuccess: ["minted"],
-      keepOnTop: true,
+      title: `Verifying ${mintType === "collection" ? "collection" : "NFT"} data`,
+      successTitle: "Data verified",
+      errorTitle: "Verification failed",
+      lines: [messages.verifyData],
+      requiredForSuccess: ["verifyData"],
     });
 
-    if (mintType === "nft" && !data.collectionAddress) {
-      updateTimelineItem({
-        groupId: "deploy",
-        update: {
-          lineId: "noCollectionAddress",
-          content: "Please select a collection first",
-          status: "error",
-        },
-      });
-      log.error("launchToken: no collection address provided", { data });
-      await stopProcessUpdateRequests();
+    if (!adminAddress) {
+      updateTimelineItem({ groupId: "verify", update: messages.adminRequired });
+      setCanRetryFresh(true);
       return;
     }
 
-    if (DEBUG) console.log("launchToken: launching token:", data);
     let walletInfo = await getWalletInfo();
-    if (DEBUG) console.log("launchToken: Wallet Info:", walletInfo);
-    if (!walletInfo.address || walletInfo.network !== chainId) {
-      await connectWallet();
-      walletInfo = await getWalletInfo();
-      if (!walletInfo.address || walletInfo.network !== chainId) {
-        updateTimelineItem({
-          groupId: "deploy",
-          update: {
-            lineId: "noAuroWallet",
-            content: `Please connect to ${chain} network first`,
-            status: "error",
-          },
-        });
-        log.error("launchToken: no Auro wallet", { walletInfo });
-        await stopProcessUpdateRequests();
-        return;
+    let connectError: string | undefined;
+    if (!walletInfo.address || walletInfo.network !== chain) {
+      const connectRes = await connectWallet();
+      if (!connectRes.success) {
+        connectError = connectRes.error;
       }
+      walletInfo = await getWalletInfo();
     }
-    const systemInfo = getSystemInfo();
-    if (DEBUG) console.log("launchToken: System Info:", systemInfo);
-    if (isError()) return;
-    setLikes((likes += 10));
-    const mina = (window as any).mina;
-    if (
-      mina === undefined ||
-      mina?.isAuro !== true ||
-      walletInfo.address === undefined
-    ) {
+
+    if (!walletInfo.address || walletInfo.network !== chain) {
       updateTimelineItem({
-        groupId: "deploy",
-        update: {
-          lineId: "noAuroWallet",
-          content: messages.noAuroWallet.content,
-          status: "error",
-        },
-      });
-      updateTimelineItem({
-        groupId: "deploy",
+        groupId: "verify",
         update: {
           lineId: "verifyData",
-          content: "Data verification failed",
+          content:
+            connectError ||
+            `Connect Auro Wallet on ${chain} and try again.`,
           status: "error",
         },
       });
-      log.error("launchToken: no Auro wallet", { walletInfo });
-      await stopProcessUpdateRequests();
+      setCanRetryFresh(true);
       return;
     }
-    if (isError()) return;
 
-    // const mintItems: MintAddressVerified[] = [];
-    // if (DEBUG) console.log("Mint addresses:", mintAddresses);
-    // for (const item of mintAddresses) {
-    //   if (item.amount === "" || item.address === "") {
-    //     if (DEBUG) console.log("Empty mint item skipped:", item);
-    //   } else {
-    //     const verified = await checkMintData(item);
-    //     if (verified !== undefined) {
-    //       if (DEBUG) console.log("Mint item verified:", verified, item);
-    //       mintItems.push(verified);
-    //     } else {
-    //       if (DEBUG) console.log("Mint item skipped:", item);
-    //       updateTimelineItem({
-    //         groupId: "deploy",
-    //         update: {
-    //           lineId: "mintDataError",
-    //           content: `Cannot mint ${item.amount} ${symbol} tokens to ${item.address} because of wrong amount or address`,
-    //           status: "error",
-    //         },
-    //       });
-    //       updateTimelineItem({
-    //         groupId: "deploy",
-    //         update: {
-    //           lineId: "verifyData",
-    //           content: "Data verification failed",
-    //           status: "error",
-    //         },
-    //       });
-    //       log.error("launchToken: mint data error", { item });
-    //       return;
-    //     }
-    //   }
-    // }
-    // if (DEBUG) console.log("Mint items filtered:", mintItems);
-    // if (isError()) return;
-
-    // updateTimelineItem({
-    //   groupId: "deploy",
-    //   update: {
-    //     lineId: "verifyData",
-    //     content: "NFT data is verified",
-    //     status: "success",
-    //   },
-    // });
-
-    let imageHash: string | undefined = undefined;
-    let imageExtension: string | undefined = undefined;
-    let bannerHash: string | undefined = undefined;
-    let bannerExtension: string | undefined = undefined;
-
-    if (banner) {
+    if (walletInfo.address !== adminAddress) {
       updateTimelineItem({
-        groupId: "deploy",
-        update: messages.banner,
+        groupId: "verify",
+        update: messages.adminAddressDoNotMatch,
       });
+      setCanRetryFresh(true);
+      return;
+    }
 
-      const base64 = await readFileAsync(banner);
-      bannerHash = await pinImage({ imageBase64: base64 });
-      bannerExtension = banner?.name?.split(".")?.pop();
-      if (bannerHash) {
-        const bannerTxMessage = (
-          <>
-            <a
-              href={await publicIpfsURL({ hash: bannerHash })}
-              className="text-accent hover:underline"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              Banner
-            </a>{" "}
-            is pinned to IPFS
-          </>
-        );
+    setSenderAddress(walletInfo.address);
+
+    updateTimelineItem({
+      groupId: "verify",
+      update: {
+        lineId: "verifyData",
+        content: `Connected wallet verified on ${chain}.`,
+        status: "success",
+      },
+    });
+
+    const deployGroup: GroupId = "deploy";
+    addLog({
+      groupId: deployGroup,
+      status: "waiting",
+      title:
+        mintType === "collection"
+          ? `Launching collection ${name}`
+          : `Minting NFT ${name}`,
+      successTitle:
+        mintType === "collection"
+          ? `Collection ${name} launched`
+          : `NFT ${name} minted`,
+      errorTitle:
+        mintType === "collection"
+          ? `Failed to launch collection ${name}`
+          : `Failed to mint NFT ${name}`,
+      requiredForSuccess: [
+        "txPrepared",
+        "txSigned",
+        "txProved",
+        "txSent",
+        "txIncluded",
+      ],
+      lines: [messages.txPrepared],
+    });
+
+    let finalBannerUrl: string | undefined;
+    if (mintType === "collection") {
+      updateTimelineItem({ groupId: deployGroup, update: messages.banner });
+      const bannerUpload = await ensureIpfsImageUrl({
+        file: banner,
+        existingUrl: bannerURL,
+      });
+      if (!bannerUpload.success || !bannerUpload.url) {
         updateTimelineItem({
-          groupId: "deploy",
+          groupId: deployGroup,
           update: {
             lineId: "banner",
-            content: bannerTxMessage,
-            status: "success",
-          },
-        });
-      } else {
-        updateTimelineItem({
-          groupId: "deploy",
-          update: {
-            lineId: "banner",
-            content: "Failed to pin NFT banner",
+            content: bannerUpload.error || "Failed to upload banner to IPFS.",
             status: "error",
           },
         });
-        log.error("launch: failed to pin banner", { bannerHash });
-        await stopProcessUpdateRequests();
+        setCanRetryFresh(true);
         return;
       }
-    } else if (bannerURL) {
-      const bannerTxMessage = (
-        <>
-          <a
-            href={bannerURL}
-            className="text-accent hover:underline"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Banner
-          </a>{" "}
-          is ready.
-        </>
-      );
+      finalBannerUrl = bannerUpload.url;
+      const safeBannerHref = toSafeHttpsUrl(finalBannerUrl);
       updateTimelineItem({
-        groupId: "deploy",
+        groupId: deployGroup,
         update: {
           lineId: "banner",
-          content: bannerTxMessage,
+          content: safeBannerHref ? (
+            <>
+              <a
+                href={safeBannerHref}
+                className="text-accent hover:underline dark:text-accent-light"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                Banner
+              </a>{" "}
+              is ready on IPFS
+            </>
+          ) : (
+            "Banner is ready on IPFS"
+          ),
           status: "success",
         },
       });
     }
-    if (image) {
-      updateTimelineItem({
-        groupId: "deploy",
-        update: messages.image,
-      });
 
-      const base64 = await readFileAsync(image);
-      imageHash = await pinImage({ imageBase64: base64 });
-      imageExtension = image?.name?.split(".")?.pop();
-      if (imageHash) {
-        const imageTxMessage = (
+    updateTimelineItem({ groupId: deployGroup, update: messages.image });
+    const imageUpload = await ensureIpfsImageUrl({
+      file: image,
+      existingUrl: imageURL,
+    });
+    if (!imageUpload.success || !imageUpload.url) {
+      updateTimelineItem({
+        groupId: deployGroup,
+        update: {
+          lineId: "image",
+          content: imageUpload.error || "Failed to upload image to IPFS.",
+          status: "error",
+        },
+      });
+      setCanRetryFresh(true);
+      return;
+    }
+
+    const finalImageUrl = imageUpload.url;
+    onImageUploaded?.(finalImageUrl);
+    const safeImageHref = toSafeHttpsUrl(finalImageUrl);
+    updateTimelineItem({
+      groupId: deployGroup,
+      update: {
+        lineId: "image",
+        content: safeImageHref ? (
           <>
             <a
-              href={await publicIpfsURL({ hash: imageHash })}
-              className="text-accent hover:underline"
+              href={safeImageHref}
+              className="text-accent hover:underline dark:text-accent-light"
               target="_blank"
               rel="noopener noreferrer"
             >
               Image
             </a>{" "}
-            is pinned to IPFS
+            is ready on IPFS
           </>
-        );
-        updateTimelineItem({
-          groupId: "deploy",
-          update: {
-            lineId: "image",
-            content: imageTxMessage,
-            status: "success",
-          },
-        });
-      } else {
-        updateTimelineItem({
-          groupId: "deploy",
-          update: {
-            lineId: "image",
-            content: "Failed to pin NFT image",
-            status: "error",
-          },
-        });
-        log.error("launch: failed to pin image", { imageHash });
-        await stopProcessUpdateRequests();
-        return;
-      }
-    } else if (imageURL) {
-      const imageTxMessage = (
-        <>
-          <a
-            href={imageURL}
-            className="text-accent hover:underline"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Image
-          </a>{" "}
-          is ready.
-        </>
-      );
-      updateTimelineItem({
-        groupId: "deploy",
-        update: {
-          lineId: "image",
-          content: imageTxMessage,
-          status: "success",
-        },
-      });
-    }
-    const bannerImage = bannerHash
-      ? await publicIpfsURL({ hash: bannerHash })
-      : bannerURL;
-    if (!bannerImage && mintType === "collection") {
-      updateTimelineItem({
-        groupId: "deploy",
-        update: {
-          lineId: "banner",
-          content: "No banner provided",
-          status: "error",
-        },
-      });
-      log.error("launch: no banner provided");
-      await stopProcessUpdateRequests();
-      return;
-    }
-    setLikes((likes += 10));
-    const nftImage = imageHash
-      ? await publicIpfsURL({ hash: imageHash })
-      : imageURL;
-    if (!nftImage) {
-      updateTimelineItem({
-        groupId: "deploy",
-        update: {
-          lineId: "image",
-          content: "No image provided",
-          status: "error",
-        },
-      });
-      log.error("launch: no image provided");
-      await stopProcessUpdateRequests();
-      return;
-    }
-    if (isError()) return;
-    setLikes((likes += 10));
+        ) : (
+          "Image is ready on IPFS"
+        ),
+        status: "success",
+      },
+    });
 
     const mintResult = await mintNFT({
       data,
-      image: nftImage,
-      banner: bannerImage,
+      image: finalImageUrl,
+      banner: finalBannerUrl,
       sender: walletInfo.address,
+      groupId: deployGroup,
       updateTimelineItem,
-      groupId: "deploy",
+      requestKeyBackup,
+      onBackupReady: setBackupArtifacts,
     });
 
-    if (DEBUG)
-      console.log("launchToken: minting NFT collection result", {
-        mintResult,
-      });
-
-    if (mintResult.success === false) {
-      updateTimelineItem({
-        groupId: "deploy",
-        update: {
-          lineId: "deployTransactionError",
-          content: mintResult.error ?? messages.deployTransactionError.content,
-          status: "error",
-        },
-      });
-      log.error("launchToken: failed to deploy token 1", { mintResult });
-      await stopProcessUpdateRequests();
-      return;
-    }
-    const {
-      jobId,
-      collectionAddress,
-      privateMetadata,
-      metadataFileName,
-      privateKeys,
-      keysFileName,
-      storage,
-      metadataRoot,
-      nftAddress,
-    } = mintResult;
-
-    if (isError()) {
-      addLog({
-        groupId: "error",
-        status: "error",
-        title: "Error minting NFT",
-        lines: [
-          {
-            lineId: "error",
-            content: "Error minting NFT",
-            status: "error",
-          },
-        ],
-      });
-      await stopProcessUpdateRequests();
-      return;
-    }
-    setLikes((likes += 20));
-
-    const tokenAddress =
-      mintType === "collection" ? collectionAddress : nftAddress;
-    const tokenAddressMsg = (
-      <>
-        {mintType === "collection" ? "NFT collection" : "NFT"} address:{" "}
-        <a
-          href={`${explorerAccountUrl()}${tokenAddress}`}
-          className="text-accent hover:underline"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          {tokenAddress}
-        </a>
-      </>
-    );
-    updateTimelineItem({
-      groupId: "deploy",
-      update: {
-        lineId: "tokenAddress",
-        content: tokenAddressMsg,
-        status: "success",
-      },
-    });
-
-    if (!collectionAddress) throw new Error("NFT collection is not deployed");
-    console.log("NFT collection address:", collectionAddress);
-    console.log("Storage address:", storage);
-    console.log("Metadata root:", metadataRoot);
-
-    updateTimelineItem({
-      groupId: "deploy",
-      update: messages.privateKeysSaved,
-    });
-    // TODO: save with password encryption
-    const blob = new Blob([privateKeys], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = keysFileName;
-    a.click();
-    const saveDeployParamsSuccessMsg = (
-      <>
-        Private keys have been saved to a{" "}
-        <a
-          href={url}
-          download={keysFileName}
-          className="text-accent hover:underline"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          JSON file
-        </a>
-      </>
-    );
-    updateTimelineItem({
-      groupId: "deploy",
-      update: {
-        lineId: "privateKeysSaved",
-        content: saveDeployParamsSuccessMsg,
-        status: "success",
-      },
-    });
-
-    const blobMetadata = new Blob([privateMetadata], {
-      type: "application/json",
-    });
-    const urlMetadata = URL.createObjectURL(blobMetadata);
-    const aMetadata = document.createElement("a");
-    aMetadata.href = urlMetadata;
-    aMetadata.download = metadataFileName;
-    aMetadata.click();
-    const saveMetadataSuccessMsg = (
-      <>
-        Metadata has been saved to a{" "}
-        <a
-          href={urlMetadata}
-          download={metadataFileName}
-          className="text-accent hover:underline"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          JSON file
-        </a>
-      </>
-    );
-    updateTimelineItem({
-      groupId: "deploy",
-      update: {
-        lineId: "metadataSaved",
-        content: saveMetadataSuccessMsg,
-        status: "success",
-      },
-    });
-
-    if (isError()) return;
-
-    const jobIdMessage = (
-      <>
-        <a
-          href={`https://silvascan.io/testnet/agent-job/${jobId}`}
-          className="text-accent hover:underline"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          Proving
-        </a>{" "}
-        the transaction...
-      </>
-    );
-
-    updateTimelineItem({
-      groupId: "deploy",
-      update: {
-        lineId: "txProved",
-        content: jobIdMessage,
-        status: "waiting",
-      },
-    });
-
-    setLikes((likes += 10));
-
-    const txIncluded = await waitForProveJob({
-      jobId,
-      groupId: "deploy",
-      updateTimelineItem,
-      type: "launch",
-    });
-
-    if (!txIncluded) {
-      addLog({
-        groupId: "error",
-        status: "error",
-        title: "Error launching token",
-        lines: [
-          {
-            lineId: "error",
-            content: "Transaction not included",
-            status: "error",
-          },
-        ],
-      });
-      log.error("launchToken: transaction not included", { txIncluded });
-      await stopProcessUpdateRequests();
-      return;
-    }
-    setLikes((likes += 20));
-    const contractVerified = await waitForContractVerification({
-      groupId: "deploy",
-      updateTimelineItem,
-      collectionAddress,
-      nftAddress,
-    });
-    if (!contractVerified) {
-      addLog({
-        groupId: "error",
-        status: "error",
-        title: "Error launching NFT",
-        lines: [
-          {
-            lineId: "error",
-            content: "Contract verification failed",
-            status: "error",
-          },
-        ],
-      });
-      log.error("launchToken: contract verification failed", {
-        contractVerified,
-      });
-      await stopProcessUpdateRequests();
-      return;
-    }
-
-    if (isError()) {
-      addLog({
-        groupId: "error",
-        status: "error",
-        title: "Error launching token",
-        lines: [
-          {
-            lineId: "error",
-            content: "Error launching token",
-            status: "error",
-          },
-        ],
-      });
-      log.error("launchToken: error launching token", { isErrorShown });
-      await stopProcessUpdateRequests();
-      return;
-    }
-    setLikes((likes += 20));
-
-    //     if (DEBUG) {
-    //       console.log("Minting tokens", mintItems);
-    //     }
-    //     setLikes((likes += 10));
-    //     log.info("launchToken: minting tokens", { mintItems });
-    //     let price = 10000;
-
-    //     if (mintItems.length > 0) {
-    //       const tokensToMint = mintItems.length;
-
-    //       const mintingTokensMsg = (
-    //         <>
-    //           Minting{" "}
-    //           <a
-    //             href={`${explorerTokenUrl()}/${tokenId}`}
-    //             className="text-accent hover:underline"
-    //             target="_blank"
-    //             rel="noopener noreferrer"
-    //           >
-    //             {symbol}
-    //           </a>{" "}
-    //           tokens to {mintItems.length} addresses...
-    //         </>
-    //       );
-    //       addLog({
-    //         groupId: "mint",
-    //         status: "waiting",
-    //         title: `Minting ${data.symbol} tokens`,
-    //         successTitle: `${data.symbol} tokens minted`,
-    //         errorTitle: `Failed to mint ${data.symbol} tokens`,
-    //         lines: [
-    //           {
-    //             lineId: "mintingTokens",
-    //             content: mintingTokensMsg,
-    //             status: "waiting",
-    //           },
-    //         ],
-    //         requiredForSuccess: ["mintingTokens", "minted"],
-    //         keepOnTop: true,
-    //       });
-
-    //       let nonce = await getAccountNonce(adminPublicKey);
-    //       let mintPromises: Promise<boolean>[] = [];
-    //       let supply = 0;
-
-    //       for (let i = 0; i < mintItems.length; i++) {
-    //         const item = mintItems[i];
-    //         const groupId = `minting-${symbol}-${i}`;
-    //         const amountMsg = (
-    //           <>
-    //             Amount: {item.amount}{" "}
-    //             <a
-    //               href={`${explorerTokenUrl()}${tokenId}`}
-    //               className="text-accent hover:underline"
-    //               target="_blank"
-    //               rel="noopener noreferrer"
-    //             >
-    //               {symbol}
-    //             </a>{" "}
-    //             tokens
-    //           </>
-    //         );
-    //         const tokenAddressMsg = (
-    //           <>
-    //             Address:{" "}
-    //             <a
-    //               href={`${explorerAccountUrl()}${item.address}`}
-    //               className="text-accent hover:underline"
-    //               target="_blank"
-    //               rel="noopener noreferrer"
-    //             >
-    //               {item.address}
-    //             </a>
-    //           </>
-    //         );
-    //         addLog({
-    //           groupId,
-    //           status: "waiting",
-    //           title: `Minting ${item.amount} ${data.symbol} tokens`,
-    //           successTitle: `${item.amount} ${data.symbol} tokens minted`,
-    //           errorTitle: `Failed to mint ${item.amount} ${data.symbol} tokens`,
-    //           lines: [
-    //             messages.txMint,
-    //             {
-    //               lineId: "amount",
-    //               content: amountMsg,
-    //               status: "success",
-    //             },
-    //             {
-    //               lineId: "address",
-    //               content: tokenAddressMsg,
-    //               status: "success",
-    //             },
-    //           ],
-    //           requiredForSuccess: ["txIncluded"],
-    //         });
-
-    //         /*
-    // export async function apiTokenTransaction(params: {
-    //   symbol: string;
-    //   updateTimelineItem: UpdateTimelineItemFunction;
-    //   sender: string;
-    //   nonce: number;
-    //   groupId: string;
-    //   action: TokenAction;
-    //   data: TransactionParams;
-
-    //         */
-
-    //         const mintParams: TokenMintTransactionParams = {
-    //           txType: "token:mint",
-    //           to: item.address,
-    //           amount: item.amount * 1_000_000_000,
-    //           tokenAddress: tokenPublicKey,
-    //           sender: adminPublicKey,
-    //           price,
-    //         };
-    //         price += Math.ceil((10000 * item.amount) / 100000);
-
-    //         const mintResult = await apiTokenTransaction({
-    //           symbol,
-    //           updateTimelineItem,
-    //           sender: adminPublicKey,
-    //           groupId,
-    //           action: "token:mint",
-    //           data: mintParams,
-    //           nonce: nonce++,
-    //           // tokenAddress: tokenPublicKey,
-    //           // adminContractAddress: adminContractPublicKey,
-    //           // adminAddress: adminPublicKey,
-    //           // to: item.address,
-    //           // amount: item.amount,
-    //           // nonce: nonce++,
-    //           // groupId,
-    //           // updateTimelineItem,
-    //           // symbol,
-    //           // lib,
-    //           // action: "mint",
-    //         });
-    //         if (mintResult.success === false || mintResult.jobId === undefined) {
-    //           break;
-    //         }
-    //         const mintJobId = mintResult.jobId;
-    //         supply += item.amount;
-    //         setTotalSupply(supply);
-    //         await sleep(1000);
-    //         showMintStatistics(tokensToMint);
-    //         await sleep(1000);
-    //         const waitForMintJobPromise = waitForProveJob({
-    //           jobId: mintJobId,
-    //           groupId,
-    //           updateTimelineItem,
-    //           type: "mint",
-    //           tokenAddress: tokenPublicKey,
-    //           accounts: [],
-    //         });
-    //         mintPromises.push(waitForMintJobPromise);
-    //         if (isError()) {
-    //           break;
-    //         }
-    //       }
-    //       while (!showMintStatistics(tokensToMint) && !isError()) {
-    //         await sleep(10000);
-    //       }
-    //       setLikes((likes += 10));
-
-    //       await Promise.all(mintPromises);
-    //       const statistics = getMintStatistics();
-    //       log.info("launchToken: finished", { data, statistics });
-    //       const mintedTokensMsg = (
-    //         <>
-    //           Successfully minted{" "}
-    //           <a
-    //             href={`${explorerTokenUrl()}${tokenId}`}
-    //             className="text-accent hover:underline"
-    //             target="_blank"
-    //             rel="noopener noreferrer"
-    //           >
-    //             {symbol}
-    //           </a>{" "}
-    //           tokens to {statistics.success} addresses
-    //         </>
-    //       );
-    //       updateTimelineItem({
-    //         groupId: "mint",
-    //         update: {
-    //           lineId: "mintingTokens",
-    //           content: mintedTokensMsg,
-    //           status: statistics.success === tokensToMint ? "success" : "error",
-    //         },
-    //       });
-    //     }
-    //     setLikes((likes += 10));
-    //     if (waitForArweaveImageTxPromise) await waitForArweaveImageTxPromise;
-    //     setLikes((likes += 10));
-    //     await waitForArweaveMetadataTxPromise;
-    //     setLikes((likes += 10));
-
-    const duration = 10 * 1000; // 10 seconds
-    const end = Date.now() + duration;
-    setIsLaunched(true);
-    const interval = setInterval(() => {
-      if (Date.now() > end) {
-        clearInterval(interval);
-        return;
+    if (!mintResult.success) {
+      if (mintResult.retrySignedPayload) {
+        setRetrySignedPayload(mintResult.retrySignedPayload);
+        setBackupArtifacts({
+          encryptedKeysJson: mintResult.retrySignedPayload.encryptedKeysJson,
+          keysFileName: mintResult.retrySignedPayload.keysFileName,
+          privateMetadata: mintResult.retrySignedPayload.privateMetadata,
+          metadataFileName: mintResult.retrySignedPayload.metadataFileName,
+        });
       }
+      // D1: Only allow building a brand-new transaction if the user never signed
+      setCanRetryFresh(!mintResult.signedByUser);
+      return;
+    }
 
-      confetti({
-        particleCount: 100,
-        startVelocity: 30,
-        spread: 360,
-        origin: {
-          x: Math.random(), // Random horizontal position
-          y: Math.random() - 0.2, // Random vertical position
-        },
-      });
-    }, 250); // Fire confetti every 250 milliseconds
-    await stopProcessUpdateRequests();
-  } catch (error: any) {
-    console.error("launchNFT catch:", error);
-    log.error("launchNFT: error launching token", { error });
+    setBackupArtifacts({
+      encryptedKeysJson: mintResult.encryptedKeysJson,
+      keysFileName: mintResult.keysFileName,
+      privateMetadata: mintResult.privateMetadata,
+      metadataFileName: mintResult.metadataFileName,
+    });
+
+    await finalizeProvedLaunch({
+      jobId: mintResult.jobId,
+      mintType,
+      collectionAddress: mintResult.collectionAddress,
+      nftAddress: mintResult.nftAddress,
+      senderAddress: walletInfo.address,
+      updateTimelineItem,
+      setCollectionAddress,
+      setTokenAddress,
+      setIsCompleted,
+      setCanRetryFresh,
+      setWaitingJobId,
+    });
+  } catch (error: unknown) {
+    const errorMsg =
+      error instanceof Error ? error.message : "Unexpected error.";
+    log.error("launch_nft_unexpected_error", { message: errorMsg });
     addLog({
       groupId: "error",
       status: "error",
-      title: "Error launching token",
-      lines: [
-        {
-          lineId: "error",
-          content: String(error?.message ?? "Unknown error"),
-          status: "error",
-        },
-      ],
+      title: "Launch error",
+      lines: [{ lineId: "error", content: errorMsg, status: "error" }],
     });
-    await stopProcessUpdateRequests();
+  } finally {
+    setIsInFlight(false);
   }
 }

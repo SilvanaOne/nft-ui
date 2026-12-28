@@ -1,24 +1,71 @@
 "use client";
-import React, { useState, ChangeEvent, DragEvent } from "react";
-import Image from "next/image";
+
+import { Pencil } from "lucide-react";
+import {
+  type ChangeEvent,
+  type DragEvent,
+  useEffect,
+  useId,
+  useState,
+} from "react";
+import { NftImage } from "@/components/ui/nft-image";
+import { validateImageFileClient } from "@/lib/ipfs-client";
 
 export interface FileUploadProps {
-  setImage: (image: File) => void;
+  setImage: (image: File | undefined) => void;
   setImageURL: (url: string | undefined) => void;
+  file?: File;
   url?: string;
   label?: string;
   description?: string;
+  error?: string;
+  onValidationError?: (message: string | undefined) => void;
 }
 
 export function FileUpload({
   setImage,
   setImageURL,
+  file,
   url,
-  label,
-  description,
+  label = "NFT collection image",
+  description = "PNG, JPEG, WebP, or GIF up to 5 MB. Drag and drop or click to browse.",
+  error,
+  onValidationError,
 }: FileUploadProps) {
-  const [dragging, setDragging] = useState<boolean>(false);
-  //const [imagePreview, setImagePreview] = useState<string>(url || "/token.png");
+  const inputId = useId();
+  const errorId = `${inputId}-error`;
+  const [dragging, setDragging] = useState(false);
+  const [localError, setLocalError] = useState<string | undefined>(undefined);
+  const [filePreviewUrl, setFilePreviewUrl] = useState<string | undefined>(
+    undefined
+  );
+
+  // Derive and revoke local blob preview strictly from the current File prop
+  useEffect(() => {
+    if (!file) {
+      setFilePreviewUrl(undefined);
+      return;
+    }
+    const objectUrl = URL.createObjectURL(file);
+    setFilePreviewUrl(objectUrl);
+    return () => {
+      URL.revokeObjectURL(objectUrl);
+    };
+  }, [file]);
+
+  const handleSelectedFile = async (selectedFile: File | undefined) => {
+    if (!selectedFile) return;
+    const validation = await validateImageFileClient(selectedFile);
+    if (!validation.valid) {
+      setLocalError(validation.error);
+      onValidationError?.(validation.error);
+      return;
+    }
+    setLocalError(undefined);
+    onValidationError?.(undefined);
+    setImage(selectedFile);
+    setImageURL(undefined);
+  };
 
   const handleDragEnter = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
@@ -37,124 +84,80 @@ export function FileUpload({
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setDragging(false);
-    const file = e.dataTransfer.files[0];
-    if (file) {
-      const url = URL.createObjectURL(file);
-      //setImagePreview(url);
-      setImage(file);
-      setImageURL(url);
-    }
+    const dropped = e.dataTransfer.files[0];
+    void handleSelectedFile(dropped);
   };
 
   const handleImageChange = (e: ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) {
-      setImage(file);
-      setImageURL(URL.createObjectURL(file)); // Set the image preview
-    }
+    const chosen = e.target.files?.[0];
+    void handleSelectedFile(chosen);
   };
 
+  const displayError = error || localError;
+  const previewSrc = filePreviewUrl ?? url ?? "/img/minanft.png";
+
   return (
-    <>
-      <div
-        className="shrink-0"
+    <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+      <section
+        aria-label={`${label} upload dropzone`}
+        className={`shrink-0 rounded-xl p-1 transition-colors ${
+          dragging ? "ring-2 ring-accent" : ""
+        }`}
         onDragEnter={handleDragEnter}
         onDragOver={handleDragOver}
         onDragLeave={handleDragLeave}
         onDrop={handleDrop}
       >
-        <figure className="relative inline-block">
-          <Image
-            src={url ?? "/img/minanft.png"}
-            alt="image"
-            height={300}
-            width={300}
-            className="rounded-xl border-[5px] border-white dark:border-jacarta-600 object-cover !w-[150px] !h-[150px] overflow-hidden "
+        <div className="relative inline-block">
+          <NftImage
+            src={previewSrc}
+            alt={label}
+            label={label}
+            width={150}
+            height={150}
+            sizes="150px"
+            allowLocalPreview
+            className="h-[150px] w-[150px] overflow-hidden rounded-xl border border-jacarta-100 object-cover dark:border-jacarta-600"
           />
-          <div className="group absolute -right-3 -bottom-2 h-8 w-8 overflow-hidden rounded-full border border-jacarta-100 bg-white text-center hover:border-transparent hover:bg-accent">
-            <input
-              type="file"
-              accept="image/*"
-              onChange={handleImageChange}
-              className="absolute top-0 left-0 w-full cursor-pointer opacity-0"
-            />
-            <div className="flex h-full items-center justify-center">
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="h-4 w-4 fill-jacarta-400 group-hover:fill-white"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M15.728 9.686l-1.414-1.414L5 17.586V19h1.414l9.314-9.314zm1.414-1.414l1.414-1.414-1.414-1.414-1.414 1.414 1.414 1.414zM7.242 21H3v-4.243L16.435 3.322a1 1 0 0 1 1.414 0l2.829 2.829a1 1 0 0 1 0 1.414L7.243 21z" />
-              </svg>
-            </div>
-          </div>
           <input
+            id={inputId}
             type="file"
-            accept="image/*,video/*,audio/*,webgl/*,.glb,.gltf"
-            id="file-upload"
+            accept="image/png,image/jpeg,image/webp,image/gif"
+            aria-invalid={Boolean(displayError)}
+            aria-describedby={displayError ? errorId : undefined}
             onChange={handleImageChange}
-            className="absolute inset-0 z-20 cursor-pointer opacity-0"
+            className="peer sr-only"
           />
-        </figure>
-      </div>
-      <div className="mt-4">
-        <span className="mb-3 block font-display text-sm text-jacarta-700 dark:text-white">
-          {label ?? "NFT collection image"}
-        </span>
-        <p className="text-sm leading-normal dark:text-jacarta-300">
-          {description ??
-            "Upload an image or GIF (maximum size 5MB). You can drag and drop a file here or click to browse."}
+          <label
+            htmlFor={inputId}
+            className="group absolute -bottom-2 -right-2 inline-flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-jacarta-100 bg-white text-jacarta-600 transition-colors hover:border-accent hover:bg-accent hover:text-white peer-focus-visible:ring-2 peer-focus-visible:ring-accent peer-focus-visible:ring-offset-2 dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200 dark:peer-focus-visible:ring-offset-jacarta-800"
+          >
+            <Pencil className="h-4 w-4" aria-hidden="true" />
+            <span className="sr-only">Choose {label}</span>
+          </label>
+        </div>
+      </section>
+
+      <div className="min-w-0 flex-1 pt-1">
+        <label
+          htmlFor={inputId}
+          className="mb-1.5 block cursor-pointer font-display text-sm font-medium text-jacarta-700 dark:text-white"
+        >
+          {label}
+        </label>
+        <p className="text-xs leading-relaxed text-jacarta-500 dark:text-jacarta-300">
+          {description}
         </p>
-      </div>
-    </>
-  );
-}
-
-/* 
-    <div className="rounded-xl border-[5px] border-white dark:border-jacarta-600 object-cover !w-[150px] !h-[150px] overflow-hidden ">
-      <div
-        onDragEnter={handleDragEnter}
-        onDragOver={handleDragOver}
-        onDragLeave={handleDragLeave}
-        onDrop={handleDrop}
-        className="group relative flex max-w-md flex-col items-center justify-center rounded-lg  bg-white py-20 px-5 text-center dark:border-jacarta-600 dark:bg-jacarta-700"
-      >
-        {imagePreview ? (
-          <Image
-            src={imagePreview}
-            alt="Preview"
-            layout="fill"
-            objectFit="contain"
-            className="absolute inset-0 z-10 rounded-lg"
-          />
-        ) : (
-          <div className="group absolute -right-3 -bottom-2 h-8 w-8 overflow-hidden rounded-full border border-jacarta-100 bg-white text-center hover:border-transparent hover:bg-accent">
-            <div className="flex h-full items-center justify-center">
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="h-4 w-4 fill-jacarta-400 group-hover:fill-white"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M15.728 9.686l-1.414-1.414L5 17.586V19h1.414l9.314-9.314zm1.414-1.414l1.414-1.414-1.414-1.414-1.414 1.414 1.414 1.414zM7.242 21H3v-4.243L16.435 3.322a1 1 0 0 1 1.414 0l2.829 2.829a1 1 0 0 1 0 1.414L7.243 21z" />
-              </svg>
-            </div>
-          </div>
+        {displayError && (
+          <p
+            id={errorId}
+            role="alert"
+            className="mt-1.5 text-xs font-medium text-red-600 dark:text-red-300"
+          >
+            {displayError}
+          </p>
         )}
-
-        <input
-          type="file"
-          accept="image/*,video/*,audio/*,webgl/*,.glb,.gltf"
-          id="file-upload"
-          onChange={handleImageChange}
-          className="absolute inset-0 z-20 cursor-pointer opacity-0"
-        />
       </div>
     </div>
-    );
-    */
+  );
+}

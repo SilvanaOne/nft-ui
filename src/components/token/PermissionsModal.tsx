@@ -1,286 +1,250 @@
-/* eslint-disable react/no-unescaped-entities */
-import React, { useState } from "react";
+"use client";
+
+import { useEffect, useId, useState } from "react";
+import { Button } from "@/components/ui/button";
 import {
-  NftPermissions,
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   CollectionPermissions,
-  Permissions,
+  NftPermissions,
+  type Permissions,
 } from "@/lib/token";
 
 export interface PermissionsModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialPermissions?: Permissions;
   onSubmit: (permissions: Permissions) => void;
   title?: string;
   buttonText: string;
   mintType: "nft" | "collection";
 }
 
-/*
-export class NftPermissions {
-  canChangeOwnerByProof?: boolean;
-  canTransfer?: boolean;
-  canApprove?: boolean;
-  canChangeMetadata?: boolean;
-  canChangeStorage?: boolean;
-  canChangeName?: boolean;
-  canChangeMetadataVerificationKeyHash?: boolean;
-  canPause?: boolean;
-  isPaused?: boolean;
-  requireOwnerAuthorizationToUpgrade?: boolean;
-  requireTransferApproval?: boolean;
+type PermissionKey =
+  | "canChangeOwnerByProof"
+  | "canTransfer"
+  | "canApprove"
+  | "canChangeMetadata"
+  | "canChangeStorage"
+  | "canChangeName"
+  | "canChangeMetadataVerificationKeyHash"
+  | "canPause"
+  | "isPaused"
+  | "requireOwnerAuthorizationToUpgrade"
+  | "requireTransferApproval";
 
-  constructor() {
-    this.canChangeOwnerByProof = false;
-    this.canTransfer = true;
-    this.canApprove = true;
-    this.canChangeMetadata = false;
-    this.canChangeStorage = false;
-    this.canChangeName = false;
-    this.canChangeMetadataVerificationKeyHash = false;
-    this.canPause = true;
-    this.isPaused = false;
-    this.requireOwnerAuthorizationToUpgrade = false;
-    this.requireTransferApproval = false;
-  }
-
-}
-*/
-
-type Item = {
+interface PermissionDescriptor {
   label: string;
-  key: string;
+  key: PermissionKey;
   description: string;
-  value: boolean;
-};
+  defaultValue: boolean;
+}
 
-const initialItems: Item[] = [
+const PERMISSION_ITEMS: PermissionDescriptor[] = [
   {
     label: "Can change owner by proof",
     key: "canChangeOwnerByProof",
     description:
-      "Allow any user to change the owner of the NFT by providing a proof.",
-    value: false,
+      "Allow changing the NFT owner via a zero-knowledge proof.",
+    defaultValue: false,
   },
   {
     label: "Can transfer",
     key: "canTransfer",
     description: "Allow the owner to transfer the NFT.",
-    value: true,
+    defaultValue: true,
   },
   {
     label: "Can approve",
     key: "canApprove",
     description:
-      "Allow the owner to approve the address authorized to transfer NFT.",
-    value: true,
+      "Allow the owner to approve an address authorized to transfer the NFT.",
+    defaultValue: true,
   },
   {
     label: "Can change metadata",
     key: "canChangeMetadata",
-    description: "Allow the owner to change the metadata of the NFT.",
-    value: false,
+    description: "Allow the owner to change the NFT metadata.",
+    defaultValue: false,
   },
   {
     label: "Can change storage",
     key: "canChangeStorage",
-    description: "Allow the owner to change the storage of the NFT.",
-    value: false,
+    description: "Allow the owner to change the NFT storage address.",
+    defaultValue: false,
   },
   {
     label: "Can change name",
     key: "canChangeName",
-    description: "Allow the owner to change the name of the NFT.",
-    value: false,
+    description: "Allow the owner to rename the NFT.",
+    defaultValue: false,
   },
   {
     label: "Can change metadata verification key hash",
     key: "canChangeMetadataVerificationKeyHash",
     description:
-      "Allow the owner to change the metadata verification key hash of the NFT.",
-    value: false,
+      "Allow the owner to update the metadata verification key hash.",
+    defaultValue: false,
   },
   {
     label: "Can pause",
     key: "canPause",
-    description: "Allow the owner to pause the NFT.",
-    value: true,
+    description: "Allow pausing the NFT.",
+    defaultValue: true,
   },
   {
     label: "Is paused",
     key: "isPaused",
-    description: "The NFT is paused.",
-    value: false,
+    description: "Start the NFT in a paused state.",
+    defaultValue: false,
   },
   {
     label: "Require owner authorization to upgrade",
     key: "requireOwnerAuthorizationToUpgrade",
-    description: "Require the owner to authorize the upgrade of the NFT.",
-    value: false,
+    description: "Require the NFT owner to authorize contract upgrades.",
+    defaultValue: false,
   },
   {
     label: "Require transfer approval",
     key: "requireTransferApproval",
     description:
-      "Require the collection admin to approve the transfer of the NFT.",
-    value: false,
+      "Require the collection admin to approve transfers in this collection.",
+    defaultValue: false,
   },
 ];
 
+function buildValuesMap(initial?: Permissions): Record<PermissionKey, boolean> {
+  return {
+    canChangeOwnerByProof:
+      initial?.nft.canChangeOwnerByProof ?? false,
+    canTransfer: initial?.nft.canTransfer ?? true,
+    canApprove: initial?.nft.canApprove ?? true,
+    canChangeMetadata: initial?.nft.canChangeMetadata ?? false,
+    canChangeStorage: initial?.nft.canChangeStorage ?? false,
+    canChangeName: initial?.nft.canChangeName ?? false,
+    canChangeMetadataVerificationKeyHash:
+      initial?.nft.canChangeMetadataVerificationKeyHash ?? false,
+    canPause: initial?.nft.canPause ?? true,
+    isPaused: initial?.nft.isPaused ?? false,
+    requireOwnerAuthorizationToUpgrade:
+      initial?.nft.requireOwnerAuthorizationToUpgrade ?? false,
+    requireTransferApproval:
+      initial?.collection.requireTransferApproval ?? false,
+  };
+}
+
 export function PermissionsModalForm({
+  open,
+  onOpenChange,
+  initialPermissions,
   onSubmit,
-  title,
+  title = "Permissions",
   buttonText,
   mintType,
 }: PermissionsModalProps) {
-  const [items, setItems] = useState<Item[]>(initialItems);
-  const [nftPermissions, setNftPermissions] = useState<NftPermissions>(
-    new NftPermissions()
+  const baseId = useId();
+  const [values, setValues] = useState<Record<PermissionKey, boolean>>(() =>
+    buildValuesMap(initialPermissions)
   );
-  const [collectionPermissions, setCollectionPermissions] =
-    useState<CollectionPermissions>(new CollectionPermissions());
 
-  const handleSubmit = () => {
-    if (onSubmit) {
-      onSubmit({
-        nft: nftPermissions,
-        collection: collectionPermissions,
-      });
+  useEffect(() => {
+    if (open) {
+      setValues(buildValuesMap(initialPermissions));
     }
-  };
+  }, [open, initialPermissions]);
 
-  const handleCheckboxChange = (key: string, value: boolean) => {
-    const nft = nftPermissions;
-    const collection = collectionPermissions;
-    const newItems = items.map((item) => {
-      if (item.key === key) {
-        return { ...item, value };
-      }
-      return item;
+  const handleSave = () => {
+    const nft = new NftPermissions({
+      canChangeOwnerByProof: values.canChangeOwnerByProof,
+      canTransfer: values.canTransfer,
+      canApprove: values.canApprove,
+      canChangeMetadata: values.canChangeMetadata,
+      canChangeStorage: values.canChangeStorage,
+      canChangeName: values.canChangeName,
+      canChangeMetadataVerificationKeyHash:
+        values.canChangeMetadataVerificationKeyHash,
+      canPause: values.canPause,
+      isPaused: values.isPaused,
+      requireOwnerAuthorizationToUpgrade:
+        values.requireOwnerAuthorizationToUpgrade,
     });
-    setItems(newItems);
-    switch (key) {
-      case "canChangeOwnerByProof":
-        nft.canChangeOwnerByProof = value;
-        break;
-      case "canTransfer":
-        nft.canTransfer = value;
-        break;
-      case "canApprove":
-        nft.canApprove = value;
-        break;
-      case "canChangeMetadata":
-        nft.canChangeMetadata = value;
-        break;
-      case "canChangeStorage":
-        nft.canChangeStorage = value;
-        break;
-      case "canChangeName":
-        nft.canChangeName = value;
-        break;
-      case "canChangeMetadataVerificationKeyHash":
-        nft.canChangeMetadataVerificationKeyHash = value;
-        break;
-      case "canPause":
-        nft.canPause = value;
-        break;
-      case "isPaused":
-        nft.isPaused = value;
-        break;
-      case "requireOwnerAuthorizationToUpgrade":
-        nft.requireOwnerAuthorizationToUpgrade = value;
-        break;
-      case "requireTransferApproval":
-        collection.requireTransferApproval = value;
-        break;
-    }
-    setNftPermissions(nft);
-    setCollectionPermissions(collection);
+    const collection = new CollectionPermissions({
+      requireTransferApproval: values.requireTransferApproval,
+    });
+    onSubmit({ nft, collection });
+    onOpenChange(false);
   };
+
+  const visibleItems = PERMISSION_ITEMS.filter(
+    (item) =>
+      mintType === "collection" || item.key !== "requireTransferApproval"
+  );
 
   return (
-    <div
-      className="modal fade"
-      id="PermissionsModal"
-      tabIndex={-1}
-      key="permissions-modal"
-      aria-labelledby="addPermissionsLabel"
-      aria-hidden="true"
-    >
-      <div className="modal-dialog max-w-3xl">
-        <div className="modal-content">
-          <div className="modal-header">
-            {title && (
-              <h5 className="modal-title text-sm" id="addPropertiesLabel">
-                {title}
-              </h5>
-            )}
-            <button
-              type="button"
-              className="btn-close"
-              data-bs-dismiss="modal"
-              aria-label="Close"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="h-6 w-6 fill-jacarta-700 dark:fill-white"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z" />
-              </svg>
-            </button>
-          </div>
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="max-w-2xl">
+        <DialogHeader>
+          <DialogTitle>{title}</DialogTitle>
+          <DialogDescription>
+            Configure on-chain permissions for this{" "}
+            {mintType === "collection" ? "collection and master NFT" : "NFT"}.
+          </DialogDescription>
+        </DialogHeader>
 
-          {items
-            .filter(
-              (item) =>
-                mintType === "collection" ||
-                item.key !== "requireTransferApproval"
-            )
-            .map((item, index) => (
+        <div className="max-h-[55vh] divide-y divide-jacarta-100 overflow-y-auto pr-1 dark:divide-jacarta-600">
+          {visibleItems.map((item) => {
+            const inputId = `${baseId}-${item.key}`;
+            const descId = `${inputId}-desc`;
+            return (
               <div
-                className="relative py-2 px-6 dark:border-jacarta-600"
                 key={item.key}
+                className="flex items-center justify-between gap-4 py-3"
               >
-                <div className="flex items-center justify-between">
-                  <div className="flex">
-                    <div>
-                      <label className="block font-display text-sm text-jacarta-700 dark:text-white">
-                        {item.label}
-                      </label>
-                      <p className="text-sm dark:text-jacarta-300">
-                        {item.description}
-                      </p>
-                    </div>
-                  </div>
-                  <input
-                    type="checkbox"
-                    value="checkbox"
-                    name="check"
-                    checked={item.value}
-                    onChange={(e) =>
-                      handleCheckboxChange(item.key, e.target.checked)
-                    }
-                    className="relative h-6 w-[2.625rem] cursor-pointer appearance-none rounded-full border-none bg-jacarta-100 after:absolute after:top-[0.1875rem] after:left-[0.1875rem] after:h-[1.125rem] after:w-[1.125rem] after:rounded-full after:bg-jacarta-400 after:transition-all checked:bg-accent checked:bg-none checked:after:left-[1.3125rem] checked:after:bg-white checked:hover:bg-accent focus:ring-transparent focus:ring-offset-0 checked:focus:bg-accent"
-                  />
+                <div className="min-w-0">
+                  <label
+                    htmlFor={inputId}
+                    className="block cursor-pointer font-display text-sm font-medium text-jacarta-700 dark:text-white"
+                  >
+                    {item.label}
+                  </label>
+                  <p
+                    id={descId}
+                    className="text-xs text-jacarta-500 dark:text-jacarta-300"
+                  >
+                    {item.description}
+                  </p>
                 </div>
+                <input
+                  id={inputId}
+                  type="checkbox"
+                  aria-describedby={descId}
+                  checked={values[item.key]}
+                  onChange={(e) => {
+                    const checked = e.target.checked;
+                    setValues((prev) => ({ ...prev, [item.key]: checked }));
+                  }}
+                  className="h-5 w-5 shrink-0 rounded border-jacarta-300 text-accent focus:ring-accent dark:border-jacarta-500 dark:bg-jacarta-700 dark:focus:ring-offset-jacarta-800"
+                />
               </div>
-            ))}
-
-          <div className="modal-footer">
-            <div className="flex items-center justify-center space-x-4">
-              <button
-                type="button"
-                data-bs-dismiss="modal"
-                className="rounded-full bg-accent py-3 px-8 text-center font-semibold text-white shadow-accent-volume transition-all hover:bg-accent-dark"
-                onClick={handleSubmit}
-              >
-                {buttonText}
-              </button>
-            </div>
-          </div>
+            );
+          })}
         </div>
-      </div>
-    </div>
+
+        <DialogFooter className="gap-2">
+          <Button variant="secondary" onClick={() => onOpenChange(false)}>
+            Cancel
+          </Button>
+          <Button variant="primary" onClick={handleSave}>
+            {buttonText}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }

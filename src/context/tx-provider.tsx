@@ -1,9 +1,7 @@
-// src/providers/counter-store-provider.tsx
 "use client";
 
-import { type ReactNode, createContext, useRef, useContext } from "react";
+import { type ReactNode, createContext, useContext, useState } from "react";
 import { useStore } from "zustand";
-
 import { type TransactionStore, createTransactionStore } from "./action";
 
 export type TransactionStoreApi = ReturnType<typeof createTransactionStore>;
@@ -19,13 +17,10 @@ export interface TransactionStoreProviderProps {
 export const TransactionStoreProvider = ({
   children,
 }: TransactionStoreProviderProps) => {
-  const storeRef = useRef<TransactionStoreApi>(null);
-  if (!storeRef?.current) {
-    storeRef.current = createTransactionStore();
-  }
+  const [store] = useState<TransactionStoreApi>(() => createTransactionStore());
 
   return (
-    <TransactionStoreContext.Provider value={storeRef.current}>
+    <TransactionStoreContext.Provider value={store}>
       {children}
     </TransactionStoreContext.Provider>
   );
@@ -35,12 +30,10 @@ export const useTransactionStore = <T,>(
   selector: (store: TransactionStore) => T
 ): T => {
   const transactionStoreContext = useContext(TransactionStoreContext);
-
   if (!transactionStoreContext) {
     throw new Error(
-      `useTransactionStore must be used within TransactionStoreProvider`
+      "useTransactionStore must be used within TransactionStoreProvider"
     );
   }
-
   return useStore(transactionStoreContext, selector);
 };

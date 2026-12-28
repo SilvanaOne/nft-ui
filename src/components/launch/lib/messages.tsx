@@ -1,5 +1,7 @@
 "use client";
-import { TimeLineItem } from "@/components/timeline/TimeLine";
+
+import type { TimeLineItem } from "@/components/timeline/TimeLine";
+
 export type GroupId =
   | "verify"
   | "image"
@@ -11,14 +13,12 @@ export type GroupId =
 export type LineId =
   | "verifyData"
   | "mintDataError"
-  | "o1js"
   | "tokenAddress"
   | "adminRequired"
   | "adminAddressDoNotMatch"
   | "noAuroWallet"
   | "image"
   | "banner"
-  | "privateKeysGenerated"
   | "privateKeysSaved"
   | "txPrepared"
   | "txMint"
@@ -53,24 +53,6 @@ export const messages: { [key in LineId]: TimeLineItem } = {
     content: "Mint data error",
     status: "error",
   },
-  o1js: {
-    lineId: "o1js",
-    content: (
-      <>
-        Loading{" "}
-        <a
-          href="https://docs.minaprotocol.com/zkapps/o1js"
-          className="text-accent hover:underline"
-          target="_blank"
-          rel="noopener noreferrer"
-        >
-          o1js
-        </a>{" "}
-        library...
-      </>
-    ),
-    status: "waiting",
-  },
   tokenAddress: {
     lineId: "tokenAddress",
     content: "Contract address is generated",
@@ -78,17 +60,17 @@ export const messages: { [key in LineId]: TimeLineItem } = {
   },
   adminRequired: {
     lineId: "adminRequired",
-    content: "Admin address is required",
+    content: "Wallet address is required",
     status: "error",
   },
   adminAddressDoNotMatch: {
     lineId: "adminAddressDoNotMatch",
-    content: "Admin address does not match with wallet address",
+    content: "Wallet address does not match the connected wallet",
     status: "error",
   },
   noAuroWallet: {
     lineId: "noAuroWallet",
-    content: "No Auro Wallet found",
+    content: "Auro Wallet was not found in this browser",
     status: "error",
   },
   image: {
@@ -98,47 +80,43 @@ export const messages: { [key in LineId]: TimeLineItem } = {
   },
   banner: {
     lineId: "banner",
-    content: "Uploading NFT collection banner to IPFS...",
-    status: "waiting",
-  },
-  privateKeysGenerated: {
-    lineId: "privateKeysGenerated",
-    content: "Generating private keys...",
+    content: "Uploading collection banner to IPFS...",
     status: "waiting",
   },
   privateKeysSaved: {
     lineId: "privateKeysSaved",
-    content: "Saving private keys...",
+    content: "Waiting for encrypted private-key backup confirmation...",
     status: "waiting",
   },
   txPrepared: {
     lineId: "txPrepared",
-    content: "Preparing the transaction...",
+    content: "Building transaction...",
     status: "waiting",
   },
   txMint: {
     lineId: "txMint",
-    content: "Preparing the transaction...",
+    content: "Building transaction...",
     status: "waiting",
   },
   txSigned: {
     lineId: "txSigned",
-    content: "Please sign the transaction...",
+    content: "Please sign the transaction in Auro Wallet...",
     status: "waiting",
   },
   txProved: {
     lineId: "txProved",
-    content: "Proving the transaction...",
+    content:
+      "Proving the transaction (this usually takes a few minutes)...",
     status: "waiting",
   },
   txSent: {
     lineId: "txSent",
-    content: "Sending the transaction...",
+    content: "Sending the transaction to Mina...",
     status: "waiting",
   },
   txIncluded: {
     lineId: "txIncluded",
-    content: "Waiting for transaction to be included in a block...",
+    content: "Waiting for transaction to be included in a Mina block...",
     status: "waiting",
   },
   mintBalance: {
@@ -148,12 +126,12 @@ export const messages: { [key in LineId]: TimeLineItem } = {
   },
   contractStateVerified: {
     lineId: "contractStateVerified",
-    content: "Verifying the contract state...",
+    content: "Verifying the contract state on-chain...",
     status: "waiting",
   },
   error: {
     lineId: "error",
-    content: "Error launching NFT",
+    content: "Error processing transaction",
     status: "error",
   },
   accountNotFound: {
@@ -168,19 +146,17 @@ export const messages: { [key in LineId]: TimeLineItem } = {
   },
   noUserSignature: {
     lineId: "noUserSignature",
-    content: "No user signature received",
+    content: "No wallet signature received",
     status: "error",
   },
-
   deployTransactionProveJobFailed: {
     lineId: "deployTransactionProveJobFailed",
-    content: "Deploy transaction proof job failed",
+    content: "Transaction proof job failed",
     status: "error",
   },
-
   deployTransactionError: {
     lineId: "deployTransactionError",
-    content: "Deploy transaction error",
+    content: "Transaction could not be completed",
     status: "error",
   },
   contractVerification: {

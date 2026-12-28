@@ -1,32 +1,29 @@
 "use client";
 
-import React, { createContext, useReducer, useContext, ReactNode } from "react";
-import { TokenAction } from "@/lib/token";
-import { NftInfo, CollectionInfo } from "@silvana-one/api";
-// import { Order } from "@/components/orderbook/OrderBook";
-import type { TokenHolder, TransactionData } from "@silvana-one/api";
-import { log } from "@/lib/log";
-interface NFTDetailsState {
-  info: NftInfo | undefined;
+import type {
+  CollectionInfo,
+  NftInfo,
+  TokenHolder,
+  TransactionData,
+} from "@silvana-one/api";
+import type React from "react";
+import { type ReactNode, createContext, useContext, useReducer } from "react";
+import type { TokenAction } from "@/lib/token";
+
+export interface NFTDetailsState {
+  info?: NftInfo;
   transactions?: TransactionData[];
-  action: TokenAction | undefined;
-  // bid: Order | undefined;
-  // offer: Order | undefined;
-  isPriceLoaded: boolean;
-  likes: number;
-  like: boolean;
+  action?: TokenAction;
 }
 
-interface CollectionDetailsState {
-  info: CollectionInfo | undefined;
+export interface CollectionDetailsState {
+  info?: CollectionInfo;
   holders?: TokenHolder[];
   transactions?: TransactionData[];
-  action: TokenAction | undefined;
-  likes: number;
-  like: boolean;
+  action?: TokenAction;
 }
 
-interface UserDetailsState {
+export interface UserDetailsState {
   avatar?: { collectionAddress: string; tokenAddress: string };
   nfts?: { collectionAddress: string; tokenAddress: string }[];
   transactions?: TransactionData[];
@@ -38,10 +35,10 @@ interface TokenDetailsStates {
   };
   collections: { [collectionAddress: string]: CollectionDetailsState };
   users: { [userAddress: string]: UserDetailsState };
-  likes: { [tokenAddress: string]: number };
   list: NftInfo[];
   favorites: string[];
 }
+
 type Action =
   | {
       type: "SET_NFT_INFO";
@@ -54,26 +51,6 @@ type Action =
   | {
       type: "SET_COLLECTION_INFO";
       payload: { collectionAddress: string; info: CollectionInfo };
-    }
-  | {
-      type: "SET_NFT_LIKES";
-      payload: {
-        collectionAddress: string;
-        tokenAddress: string;
-        likes: number;
-      }[];
-    }
-  | {
-      type: "SET_COLLECTION_LIKES";
-      payload: { collectionAddress: string; likes: number };
-    }
-  | {
-      type: "ADD_NFT_LIKE";
-      payload: { collectionAddress: string; tokenAddress: string };
-    }
-  | {
-      type: "ADD_COLLECTION_LIKE";
-      payload: { collectionAddress: string };
     }
   | {
       type: "SET_HOLDERS";
@@ -106,30 +83,6 @@ type Action =
       type: "SET_COLLECTION_ACTION";
       payload: { collectionAddress: string; action: TokenAction | undefined };
     }
-  // | {
-  //     type: "SET_NFT_BID";
-  //     payload: {
-  //       collectionAddress: string;
-  //       tokenAddress: string;
-  //       bid: Order | undefined;
-  //     };
-  //   }
-  // | {
-  //     type: "SET_COLLECTION_BID";
-  //     payload: { collectionAddress: string; bid: Order | undefined };
-  //   }
-  // | {
-  //     type: "SET_NFT_OFFER";
-  //     payload: {
-  //       collectionAddress: string;
-  //       tokenAddress: string;
-  //       offer: Order | undefined;
-  //     };
-  //   }
-  // | {
-  //     type: "SET_COLLECTION_OFFER";
-  //     payload: { collectionAddress: string; offer: Order | undefined };
-  //   }
   | {
       type: "SET_ITEMS";
       payload: { items: NftInfo[] };
@@ -137,10 +90,6 @@ type Action =
   | {
       type: "SET_FAVORITES";
       payload: { favorites: string[] };
-    }
-  | {
-      type: "ADD_FAVORITE";
-      payload: { tokenAddress: string };
     }
   | {
       type: "SET_USER_AVATAR";
@@ -176,7 +125,6 @@ const initialState: TokenDetailsStates = {
   collections: {},
   list: [],
   favorites: [],
-  likes: {},
   users: {},
 };
 
@@ -185,12 +133,7 @@ const TokenDetailsContext = createContext<{
   dispatch: React.Dispatch<Action>;
 }>({
   state: initialState,
-  dispatch: () => {
-    log.error(
-      "Error: Dispatch TokenDetailsContext called but no provider found"
-    );
-    return null;
-  },
+  dispatch: () => {},
 });
 
 const tokenDetailsReducer = (
@@ -198,128 +141,105 @@ const tokenDetailsReducer = (
   action: Action
 ): TokenDetailsStates => {
   switch (action.type) {
-    case "SET_NFT_INFO":
+    case "SET_NFT_INFO": {
+      const col = state.nfts[action.payload.collectionAddress] ?? {};
+      const existing = col[action.payload.tokenAddress] ?? {};
       return {
         ...state,
         nfts: {
           ...state.nfts,
           [action.payload.collectionAddress]: {
-            ...(state.nfts[action.payload.collectionAddress] ?? {}),
+            ...col,
             [action.payload.tokenAddress]: {
-              ...((state.nfts[action.payload.collectionAddress] ?? {})[
-                action.payload.tokenAddress
-              ] ?? {}),
+              ...existing,
               info: action.payload.info,
             },
           },
         },
       };
-
+    }
     case "SET_COLLECTION_INFO":
       return {
         ...state,
         collections: {
-          ...(state.collections ?? {}),
+          ...state.collections,
           [action.payload.collectionAddress]: {
             ...(state.collections[action.payload.collectionAddress] ?? {}),
             info: action.payload.info,
           },
         },
       };
-
     case "SET_HOLDERS":
       return {
         ...state,
         collections: {
           ...state.collections,
           [action.payload.collectionAddress]: {
-            ...state.collections[action.payload.collectionAddress],
+            ...(state.collections[action.payload.collectionAddress] ?? {}),
             holders: action.payload.holders,
           },
         },
       };
-    case "SET_NFT_TRANSACTIONS":
+    case "SET_NFT_TRANSACTIONS": {
+      const col = state.nfts[action.payload.collectionAddress] ?? {};
+      const existing = col[action.payload.tokenAddress] ?? {};
       return {
         ...state,
         nfts: {
           ...state.nfts,
           [action.payload.collectionAddress]: {
-            ...state.nfts[action.payload.collectionAddress],
+            ...col,
             [action.payload.tokenAddress]: {
-              ...state.nfts[action.payload.collectionAddress][
-                action.payload.tokenAddress
-              ],
+              ...existing,
               transactions: action.payload.transactions,
             },
           },
         },
       };
+    }
     case "SET_COLLECTION_TRANSACTIONS":
       return {
         ...state,
         collections: {
           ...state.collections,
           [action.payload.collectionAddress]: {
-            ...state.collections[action.payload.collectionAddress],
+            ...(state.collections[action.payload.collectionAddress] ?? {}),
             transactions: action.payload.transactions,
           },
         },
       };
-    case "SET_NFT_ACTION":
+    case "SET_NFT_ACTION": {
+      const col = state.nfts[action.payload.collectionAddress] ?? {};
+      const existing = col[action.payload.tokenAddress] ?? {};
       return {
         ...state,
         nfts: {
           ...state.nfts,
           [action.payload.collectionAddress]: {
-            ...state.nfts[action.payload.collectionAddress],
+            ...col,
             [action.payload.tokenAddress]: {
-              ...state.nfts[action.payload.collectionAddress][
-                action.payload.tokenAddress
-              ],
+              ...existing,
               action: action.payload.action,
             },
           },
         },
       };
+    }
     case "SET_COLLECTION_ACTION":
       return {
         ...state,
         collections: {
           ...state.collections,
           [action.payload.collectionAddress]: {
-            ...state.collections[action.payload.collectionAddress],
+            ...(state.collections[action.payload.collectionAddress] ?? {}),
             action: action.payload.action,
           },
         },
       };
-    // case "SET_NFT_BID":
-    //   return {
-    //     ...state,
-    //     nfts: {
-    //       ...state.nfts,
-    //       [action.payload.collectionAddress]: {
-    //         ...state.nfts[action.payload.collectionAddress],
-    //         [action.payload.tokenAddress]: {
-    //           ...state.nfts[action.payload.collectionAddress][
-    //             action.payload.tokenAddress
-    //           ],
-    //           bid: action.payload.bid,
-    //         },
-    //       },
-    //     },
-    //   };
-
     case "SET_FAVORITES":
       return {
         ...state,
         favorites: action.payload.favorites,
-      };
-    case "ADD_FAVORITE":
-      return {
-        ...state,
-        favorites: state.favorites.includes(action.payload.tokenAddress)
-          ? state.favorites
-          : [...state.favorites, action.payload.tokenAddress],
       };
     case "SET_ITEMS":
       return {
@@ -332,7 +252,7 @@ const tokenDetailsReducer = (
         users: {
           ...state.users,
           [action.payload.userAddress]: {
-            ...state.users[action.payload.userAddress],
+            ...(state.users[action.payload.userAddress] ?? {}),
             avatar: action.payload.avatar,
           },
         },
@@ -343,7 +263,7 @@ const tokenDetailsReducer = (
         users: {
           ...state.users,
           [action.payload.userAddress]: {
-            ...state.users[action.payload.userAddress],
+            ...(state.users[action.payload.userAddress] ?? {}),
             nfts: action.payload.nfts,
           },
         },
@@ -354,22 +274,22 @@ const tokenDetailsReducer = (
         users: {
           ...state.users,
           [action.payload.userAddress]: {
-            ...state.users[action.payload.userAddress],
+            ...(state.users[action.payload.userAddress] ?? {}),
             transactions: action.payload.transactions,
           },
         },
       };
-    case "ADD_USER_TRANSACTIONS":
+    case "ADD_USER_TRANSACTIONS": {
+      const existingTxs =
+        state.users[action.payload.userAddress]?.transactions ?? [];
       return {
         ...state,
         users: {
           ...state.users,
           [action.payload.userAddress]: {
-            ...state.users[action.payload.userAddress],
+            ...(state.users[action.payload.userAddress] ?? {}),
             transactions: [
-              ...(
-                state.users[action.payload.userAddress]?.transactions ?? []
-              ).filter(
+              ...existingTxs.filter(
                 (existingTx) =>
                   !action.payload.transactions.some(
                     (newTx) => newTx.hash === existingTx.hash
@@ -380,6 +300,7 @@ const tokenDetailsReducer = (
           },
         },
       };
+    }
     default:
       return state;
   }

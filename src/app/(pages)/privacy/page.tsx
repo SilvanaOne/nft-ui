@@ -1,18 +1,16 @@
-"use client";
-
+import type { Metadata } from "next";
 import TokenFooter from "@/components/footer/TokenFooter";
-//import TokenHeader from "@/components/headers/TokenHeader";
 import Privacy from "@/components/pages/privacy/Privacy";
 
-// export const metadata = {
-//   title: "Privacy Policy || MinaTokens.com",
-// };
+export const metadata: Metadata = {
+  title: "Privacy Policy",
+  description: "MinaNFT Privacy Policy and third-party service disclosures.",
+};
 
 export default function PrivacyPage() {
   return (
     <>
-      {/* <TokenHeader showSearch={false} /> */}
-      <main className="pt-[5.5rem] lg:pt-24">
+      <main id="main-content" className="pt-[5.5rem] lg:pt-24">
         <Privacy />
       </main>
       <TokenFooter />

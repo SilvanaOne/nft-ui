@@ -1,0 +1,60 @@
+# Standalone CI gate for SilvanaOne/nft-ui.
+# Mirrors ci-kit standards directly until ci-kit finishes development and is adopted.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  gate:
+    name: gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      NEXT_TELEMETRY_DISABLED: "1"
+      NEXT_PUBLIC_CHAIN: mina:devnet
+      MINATOKENS_JWT_KEY: placeholder
+      NFT_ALGOLIA_PROJECT: placeholder
+      NFT_ALGOLIA_KEY: placeholder
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+
+      - name: Install application dependencies
+        run: npm ci --ignore-scripts
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Lint (Biome)
+        run: npm run lint
+
+      - name: Unit tests
+        run: node --test --test-isolation=none tests/*.test.mts
+
+      - name: Production build (offline env)
+        run: npm run build
+
+      - name: Audit application dependencies
+        run: npm audit --audit-level=low
+
+      - name: Install and audit deploy CLI lockfile
+        run: |
+          npm ci --ignore-scripts --prefix ci/vercel
+          npm audit --audit-level=low --prefix ci/vercel

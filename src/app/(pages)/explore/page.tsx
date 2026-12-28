@@ -1,30 +1,23 @@
-"use client";
-
+import type { Metadata } from "next";
 import TokenFooter from "@/components/footer/TokenFooter";
-//import TokenHeader from "@/components/headers/TokenHeader";
 import TokenList from "@/components/home/TokenList";
-import { FC } from "react";
-import { getSiteName } from "@/lib/chain";
 
-// export const metadata = {
-//   title: `${getSiteName()} | Explore`,
-// };
+export const metadata: Metadata = {
+  title: "Explore NFTs",
+  description: "Browse, search, and filter NFTs and collections on Mina.",
+};
 
-const ExploreTokens: FC = () => {
+export default function ExplorePage() {
   return (
     <>
-      {/* <TokenHeader /> */}
-      <main className="mt-4">
+      <main id="main-content" className="mt-4">
         <TokenList
           title="Explore"
-          showIcon={false}
-          hideFilters={true}
+          hideFilters={false}
           key="explore-list"
         />
       </main>
       <TokenFooter />
     </>
   );
-};
-
-export default ExploreTokens;
+}

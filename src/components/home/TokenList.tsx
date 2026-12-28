@@ -1,63 +1,47 @@
 "use client";
 
+import type { CollectionInfo, NftInfo } from "@silvana-one/api";
+import { Heart, Layers, RefreshCw, Sparkles } from "lucide-react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { toast } from "react-toastify";
+import Pagination from "@/components/common/Pagination";
 import Sidebar from "@/components/nft/Sidebar";
-import { algoliaGetCollectionList, algoliaGetNFTs } from "@/lib/search";
-import Image from "next/image";
-import Link from "next/link";
-import React, { useEffect, useState, useContext } from "react";
-import { SearchContext } from "@/context/search";
+import { Button } from "@/components/ui/button";
+import { NftCard } from "@/components/ui/nft-card";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
+import { NftCardSkeletonGrid } from "@/components/ui/skeleton";
 import { AddressContext } from "@/context/address";
+import { SearchContext } from "@/context/search";
+import { getChainId } from "@/lib/chain";
+import { readFavoriteIds, subscribeFavorites } from "@/lib/favorites";
+import {
+  algoliaGetCollectionList,
+  algoliaGetFavoritesByIds,
+  algoliaGetNFTs,
+} from "@/lib/search";
+import { MAX_FAVORITE_IDS_PER_QUERY } from "@/lib/validation";
+import { connectWallet, getWalletInfo } from "@/lib/wallet";
 
-// import tippy from "tippy.js";
-import { getWalletInfo, connectWallet } from "@/lib/wallet";
-import Highlight from "./Highlight";
-import Pagination from "../common/Pagination";
-import { unavailableCountry, checkAvailability } from "@/lib/availability";
-import NotAvailable from "@/components/pages/NotAvailable";
-import { log } from "@/lib/log";
-import { useTokenDetails } from "@/context/details";
-// import { Order } from "@/components/orderbook/OrderBook";
-import { CollectionInfo, NftInfo } from "@silvana-one/api";
-const DEBUG = process.env.NEXT_PUBLIC_DEBUG === "true";
+type CategoryFilter = "all" | "owned" | "issued" | "favorites";
 
-type categoriesTypes = "issued" | "owned" | "favorites";
-interface Category {
-  id: categoriesTypes;
-  name: string;
-  selected: boolean;
-  icon: string;
-}
-
-const categoriesIndexes: Record<categoriesTypes, number> = {
-  owned: 0,
-  issued: 1,
-  favorites: 2,
-};
-
-const initialCategories: Category[] = [
-  {
-    id: "owned",
-    selected: false,
-    name: "My NFTs",
-    icon: "M2 4a1 1 0 0 1 1-1h18a1 1 0 0 1 1 1v5.5a2.5 2.5 0 1 0 0 5V20a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4zm6.085 15a1.5 1.5 0 0 1 2.83 0H20v-2.968a4.5 4.5 0 0 1 0-8.064V5h-9.085a1.5 1.5 0 0 1-2.83 0H4v14h4.085zM9.5 11a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm0 5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z",
-  },
-  {
-    id: "issued",
-    selected: false,
-    name: "Collections I created",
-    icon: "M2 4a1 1 0 0 1 1-1h18a1 1 0 0 1 1 1v5.5a2.5 2.5 0 1 0 0 5V20a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4zm6.085 15a1.5 1.5 0 0 1 2.83 0H20v-2.968a4.5 4.5 0 0 1 0-8.064V5h-9.085a1.5 1.5 0 0 1-2.83 0H4v14h4.085zM9.5 11a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3zm0 5a1.5 1.5 0 1 1 0-3 1.5 1.5 0 0 1 0 3z",
-  },
-  {
-    id: "favorites",
-    selected: false,
-    name: "Favorites",
-    icon: "M12 21.35l-1.45-1.32C5.4 15.36 2 12.28 2 8.5 2 5.42 4.42 3 7.5 3c1.74 0 3.41.81 4.5 2.09C13.09 3.81 14.76 3 16.5 3 19.58 3 22 5.42 22 8.5c0 3.78-3.4 6.86-8.55 11.54L12 21.35z",
-  },
-];
+const NUMBER_OF_ITEMS_OPTIONS = [20, 50, 100] as const;
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 export type TokenListProps = {
   title?: string;
-  showIcon: boolean;
   initialNumberOfItems?: number;
   hideSidebar?: boolean;
   hideFilters?: boolean;
@@ -65,582 +49,572 @@ export type TokenListProps = {
   nfts?: NftInfo[];
 };
 
-const numberOfItemsOptions = [20, 50, 100];
-let connectWalletError = false;
+function sortNfts(items: NftInfo[]): NftInfo[] {
+  return [...items]
+    .filter((item) => item.tokenAddress !== item.collectionAddress)
+    .sort((a, b) => {
+      const aHasPrice = typeof a.price === "number" && a.price > 0;
+      const bHasPrice = typeof b.price === "number" && b.price > 0;
+      if (aHasPrice && !bHasPrice) return -1;
+      if (!aHasPrice && bHasPrice) return 1;
+      const aTime = a.updated || a.created || 0;
+      const bTime = b.updated || b.created || 0;
+      return bTime - aTime;
+    });
+}
+
+function matchesFavoriteFilters(
+  item: NftInfo,
+  filters: {
+    query: string;
+    collectionAddress?: string;
+    minPrice?: number;
+    maxPrice?: number;
+    createdLaterThan?: number;
+  }
+): boolean {
+  if (
+    filters.collectionAddress &&
+    item.collectionAddress !== filters.collectionAddress
+  ) {
+    return false;
+  }
+  const price = typeof item.price === "number" ? item.price : 0;
+  if (filters.minPrice !== undefined && price < filters.minPrice) {
+    return false;
+  }
+  if (
+    filters.maxPrice !== undefined &&
+    (price <= 0 || price > filters.maxPrice)
+  ) {
+    return false;
+  }
+  if (
+    filters.createdLaterThan !== undefined &&
+    (item.created ?? 0) < filters.createdLaterThan
+  ) {
+    return false;
+  }
+  const q = filters.query.trim().toLowerCase();
+  if (q) {
+    const hay = `${item.name ?? ""} ${item.collectionName ?? ""} ${item.description ?? ""}`.toLowerCase();
+    if (!hay.includes(q)) return false;
+  }
+  return true;
+}
 
 export default function TokenList({
   title,
-  showIcon,
   initialNumberOfItems,
-  hideSidebar,
+  hideSidebar = false,
   hideFilters = false,
   collectionAddress,
   nfts,
 }: TokenListProps) {
-  const [categories, setCategories] = useState<Category[]>(initialCategories);
-  const [refreshCounter, setRefreshCounter] = useState<number>(0);
-  const { state, dispatch } = useTokenDetails();
-  const [itemsToDisplay, setItemsToDisplay] = useState<NftInfo[]>(nfts ?? []);
-  const [collections, setCollections] = useState<CollectionInfo[]>([]);
-  const [page, setPage] = useState<number>(1);
-  const [totalPages, setTotalPages] = useState<number>(1);
-  const [numberOfItems, setNumberOfItems] = useState<number>(
-    initialNumberOfItems ?? numberOfItemsOptions[0]
+  const { search, setSearch } = useContext(SearchContext);
+  const { address, setAddress } = useContext(AddressContext);
+
+  const [activeCategory, setActiveCategory] = useState<CategoryFilter>("all");
+  const [refreshCounter, setRefreshCounter] = useState(0);
+  const [items, setItems] = useState<NftInfo[]>(() =>
+    nfts ? sortNfts(nfts) : []
   );
-  const [isAvailable, setIsAvailable] = useState<boolean>(!unavailableCountry);
+  const [isLoading, setIsLoading] = useState(!nfts);
+  const [errorMessage, setErrorMessage] = useState<string | undefined>(
+    undefined
+  );
+  const [issuedTruncated, setIssuedTruncated] = useState(false);
+
+  const [collections, setCollections] = useState<CollectionInfo[]>([]);
+  const [collectionsTruncated, setCollectionsTruncated] = useState(false);
   const [selectedCollection, setSelectedCollection] = useState<
     string | undefined
   >(undefined);
-  const { search } = useContext(SearchContext);
-  const { address, setAddress } = useContext(AddressContext);
-  const [onSale, setOnSale] = useState<boolean>(false);
-  const [newNFT, setNewNFT] = useState<boolean>(false);
-  const [minPrice, setMinPrice] = useState<number | undefined>(undefined);
-  const [maxPrice, setMaxPrice] = useState<number | undefined>(undefined);
+  const [onSale, setOnSale] = useState(false);
+  const [newNFT, setNewNFT] = useState(false);
   const [priceRange, setPriceRange] = useState<{
     minPrice?: number;
     maxPrice?: number;
-  }>({ minPrice: undefined, maxPrice: undefined });
+  }>({});
 
-  function setListSelectedCollection(collection: string | undefined) {
-    setSelectedCollection(collection);
-  }
+  const [page, setPage] = useState(1);
+  const [totalPages, setTotalPages] = useState(1);
+  const [numberOfItems, setNumberOfItems] = useState<number>(
+    initialNumberOfItems &&
+      (NUMBER_OF_ITEMS_OPTIONS as readonly number[]).includes(
+        initialNumberOfItems
+      )
+      ? initialNumberOfItems
+      : NUMBER_OF_ITEMS_OPTIONS[0]
+  );
 
+  const [debouncedSearch, setDebouncedSearch] = useState(search);
+  const prevDebouncedSearchRef = useRef(search);
+  const [favoriteVersion, setFavoriteVersion] = useState(0);
+  const requestIdRef = useRef(0);
+
+  // Debounce search query by 300ms and reset to page 1 on change (never inside a state updater)
   useEffect(() => {
-    if (nfts) setItemsToDisplay(nfts);
+    const timer = setTimeout(() => {
+      if (prevDebouncedSearchRef.current !== search) {
+        prevDebouncedSearchRef.current = search;
+        setDebouncedSearch(search);
+        setPage(1);
+      }
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const effectiveCollection = collectionAddress ?? selectedCollection;
+
+  const handleSelectCategory = (next: CategoryFilter) => {
+    setActiveCategory(next);
+    setPage(1);
+  };
+
+  const handleSelectCollection = (next: string | undefined) => {
+    setSelectedCollection(next);
+    setPage(1);
+  };
+
+  const handleSetOnSale = (next: boolean) => {
+    setOnSale(next);
+    setPage(1);
+  };
+
+  const handleSetNewNFT = (next: boolean) => {
+    setNewNFT(next);
+    setPage(1);
+  };
+
+  const handleSetPriceRange = (next: { minPrice?: number; maxPrice?: number }) => {
+    setPriceRange(next);
+    setPage(1);
+  };
+
+  // Sync static nfts prop when used on User profile page
+  useEffect(() => {
+    if (nfts) {
+      setItems(sortNfts(nfts));
+      setIsLoading(false);
+      setErrorMessage(undefined);
+    }
   }, [nfts]);
 
+  // Subscribe to favorite changes only when viewing the Favorites filter
   useEffect(() => {
-    // tippy("[data-tippy-content]");
-    checkAvailability().then((result) => {
-      setIsAvailable(!result);
-      if (result) window.location.href = "/not-available";
+    if (activeCategory !== "favorites") return;
+    return subscribeFavorites(() => {
+      setFavoriteVersion((v) => v + 1);
     });
-  }, []);
+  }, [activeCategory]);
 
-  const listOfNumberOfItems =
-    initialNumberOfItems && !numberOfItemsOptions.includes(initialNumberOfItems)
-      ? [initialNumberOfItems, ...numberOfItemsOptions]
-      : numberOfItemsOptions;
-
+  // Load collections for sidebar
   useEffect(() => {
-    // const filtered = categories[categoriesIndexes.favorites].selected
-    //   ? state.list.filter((item) =>
-    //       state.favorites.includes(item.collectionAddress)
-    //     )
-    //   : state.list;
-    const filteredByCollection = collectionAddress
-      ? state.list.filter(
-          (item) => item.collectionAddress === collectionAddress
-        )
-      : state.list;
-    const filteredByMasterNFT = filteredByCollection.filter(
-      (item) => item.tokenAddress !== item.collectionAddress
-    );
-    // Sort NFTs - ones with price first, then by update time
-    const sortedByPriceAndTime = filteredByMasterNFT.sort((a, b) => {
-      // First compare by price existence
-      if (a.price && !b.price) return -1;
-      if (!a.price && b.price) return 1;
+    if (hideSidebar || nfts) return;
+    let cancelled = false;
+    void (async () => {
+      const res = await algoliaGetCollectionList();
+      if (cancelled) return;
+      if (res.ok) {
+        setCollections(res.collections);
+        setCollectionsTruncated(Boolean(res.truncated));
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [hideSidebar, nfts]);
 
-      // If both have price or both don't have price, sort by update time
-      const aTime = a.updated || a.created || 0;
-      const bTime = b.updated || b.created || 0;
-      return bTime - aTime; // Most recent first
-    });
-    if (!nfts) setItemsToDisplay(sortedByPriceAndTime);
-  }, [categories, state.list, state.favorites, numberOfItems]);
+  const effectiveMinPrice =
+    priceRange.minPrice !== undefined
+      ? onSale
+        ? Math.max(priceRange.minPrice, 0.0001)
+        : priceRange.minPrice
+      : onSale || priceRange.maxPrice !== undefined
+        ? 0.0001
+        : undefined;
 
-  const setItems = (items: NftInfo[]) =>
-    dispatch({
-      type: "SET_ITEMS",
-      payload: { items },
-    });
+  const fetchTokenList = useCallback(
+    async (_trigger: number) => {
+      if (nfts) return;
+      const reqId = ++requestIdRef.current;
+      const isStale = () => requestIdRef.current !== reqId;
 
-  const setFavorites = (favorites: string[]) =>
-    dispatch({
-      type: "SET_FAVORITES",
-      payload: { favorites },
-    });
+      setIsLoading(true);
+      setErrorMessage(undefined);
+      setIssuedTruncated(false);
 
-  const addFavorite = (tokenAddress: string) =>
-    dispatch({
-      type: "ADD_FAVORITE",
-      payload: { tokenAddress },
-    });
+      // Compute the 7-day cutoff inside the fetch callback (never in render deps)
+      const createdLaterThan = newNFT ? Date.now() - SEVEN_DAYS_MS : undefined;
 
-  const setLikes = (
-    likes: { collectionAddress: string; tokenAddress: string; likes: number }[]
-  ) =>
-    dispatch({
-      type: "SET_NFT_LIKES",
-      payload: likes,
-    });
-
-  const addLike = async (collectionAddress: string, tokenAddress: string) => {
-    addFavorite(tokenAddress);
-    const index = state.list.findIndex(
-      (elm) => elm.tokenAddress === tokenAddress
-    );
-    if (index !== -1) {
-      setLikes([
-        {
-          collectionAddress,
-          tokenAddress: state.list[index].tokenAddress,
-          likes: (state.list[index].likes ?? 0) + 1,
-        },
-      ]);
-    }
-    //if (address) await writeLike({ tokenAddress, userAddress: address });
-  };
-
-  const isLiked = (tokenAddress: string) => {
-    return state.favorites.includes(tokenAddress);
-  };
-
-  useEffect(() => {
-    const fetchTokenList = async () => {
-      let userAddress = address;
-      let onlyFavorites = categories[categoriesIndexes.favorites].selected;
-      let onlyOwned = categories[categoriesIndexes.owned].selected;
-      let onlyIssued = categories[categoriesIndexes.issued].selected;
-      if (userAddress === undefined) {
-        userAddress = (await getWalletInfo()).address;
-        if (
-          userAddress === undefined &&
-          (onlyFavorites || onlyOwned || onlyIssued)
-        ) {
-          userAddress = (await connectWallet())?.address;
-          if (userAddress === undefined) {
-            console.error("Cannot connect wallet");
-            if (!connectWalletError) {
-              log.info("Cannot connect wallet");
-              connectWalletError = true;
+      try {
+        // Favorites filter requires NO wallet connection
+        if (activeCategory === "favorites") {
+          const favoriteIds = readFavoriteIds();
+          if (favoriteIds.length === 0) {
+            if (!isStale()) {
+              setItems([]);
+              setTotalPages(0);
+              setIsLoading(false);
             }
-            onlyFavorites = false;
-            onlyOwned = false;
-            onlyIssued = false;
-            setCategories(initialCategories);
+            return;
+          }
+
+          const fetched: NftInfo[] = [];
+          for (
+            let i = 0;
+            i < favoriteIds.length;
+            i += MAX_FAVORITE_IDS_PER_QUERY
+          ) {
+            const chunk = favoriteIds.slice(i, i + MAX_FAVORITE_IDS_PER_QUERY);
+            const res = await algoliaGetFavoritesByIds({ ids: chunk });
+            if (isStale()) return;
+            if (!res.ok) {
+              setErrorMessage(
+                res.error || "Could not load favorite NFTs. Please try again."
+              );
+              setIsLoading(false);
+              return;
+            }
+            fetched.push(...res.items);
+          }
+
+          if (isStale()) return;
+
+          const filtered = sortNfts(
+            fetched.filter((item) =>
+              matchesFavoriteFilters(item, {
+                query: debouncedSearch,
+                collectionAddress: effectiveCollection,
+                minPrice: effectiveMinPrice,
+                maxPrice: priceRange.maxPrice,
+                createdLaterThan,
+              })
+            )
+          );
+          const total = Math.ceil(filtered.length / numberOfItems);
+          const clampedPage = total > 0 ? Math.min(page, total) : 1;
+          const start = (clampedPage - 1) * numberOfItems;
+          setItems(filtered.slice(start, start + numberOfItems));
+          setTotalPages(total);
+          if (clampedPage !== page) {
+            setPage(clampedPage);
+          }
+          setIsLoading(false);
+          return;
+        }
+
+        let userAddress = address;
+        const needsWallet =
+          activeCategory === "owned" || activeCategory === "issued";
+        if (needsWallet && !userAddress) {
+          const expectedChain = getChainId();
+          const info = await getWalletInfo();
+          if (isStale()) return;
+          if (info.address && info.network === expectedChain) {
+            userAddress = info.address;
+          } else {
+            const connected = await connectWallet();
+            if (isStale()) return;
+            if (connected.success && connected.address) {
+              userAddress = connected.address;
+            }
+          }
+          if (userAddress) {
+            // Updating AddressContext re-triggers fetchTokenList once with the connected address
+            setAddress(userAddress);
+            return;
+          } else {
+            toast.info(
+              "Connect Auro Wallet to filter by your NFTs or collections."
+            );
+            setActiveCategory("all");
+            setIsLoading(false);
+            return;
           }
         }
-      }
-      if (address !== userAddress) {
-        setAddress(userAddress);
-        if (DEBUG) console.log("address", userAddress);
-      }
 
-      const searchResult = await algoliaGetNFTs({
-        query: search,
-        page: page - 1,
-        hitsPerPage: numberOfItems < 20 ? 20 : numberOfItems,
-        onlyFavorites,
-        favorites: onlyFavorites ? state.favorites : [],
-        ownedByAddress: onlyOwned ? userAddress : undefined,
-        issuedByAddress: onlyIssued ? userAddress : undefined,
-        collectionAddress: selectedCollection,
-        minPrice: priceRange.minPrice ?? (onSale ? 0.0001 : undefined),
-        maxPrice: priceRange.maxPrice,
-        createdLaterThan: newNFT
-          ? Date.now() - 1000 * 60 * 60 * 24 * 7
-          : undefined,
-      });
-      console.log("searchResult", searchResult);
-
-      let newItems: NftInfo[] = searchResult?.hits ?? [];
-
-      setItems(newItems);
-      setTotalPages(searchResult?.nbPages ?? 1);
-
-      if (DEBUG)
-        console.log("Search results:", {
-          userAddress,
-          categories,
-          newItems,
+        const result = await algoliaGetNFTs({
+          query: debouncedSearch,
+          page: page - 1,
+          hitsPerPage: numberOfItems,
+          ownedByAddress: activeCategory === "owned" ? userAddress : undefined,
+          issuedByAddress:
+            activeCategory === "issued" ? userAddress : undefined,
+          collectionAddress: effectiveCollection,
+          minPrice: effectiveMinPrice,
+          maxPrice: priceRange.maxPrice,
+          createdLaterThan,
         });
-    };
-    if (!nfts) fetchTokenList();
-  }, [
-    categories,
-    numberOfItems,
-    page,
-    search,
-    refreshCounter,
-    selectedCollection,
-    onSale,
-    newNFT,
-    priceRange,
-  ]);
+
+        if (isStale()) return;
+
+        if (!result.ok || !result.data) {
+          setErrorMessage(
+            result.error || "Failed to load NFTs. Please try again."
+          );
+          setItems([]);
+          setTotalPages(0);
+          setIsLoading(false);
+          return;
+        }
+
+        setItems(sortNfts(result.data.hits));
+        setTotalPages(result.data.nbPages);
+        setIssuedTruncated(Boolean(result.truncated));
+        setIsLoading(false);
+      } catch {
+        if (!isStale()) {
+          setErrorMessage("Failed to load NFTs. Please try again.");
+          setIsLoading(false);
+        }
+      }
+    },
+    [
+      nfts,
+      activeCategory,
+      address,
+      setAddress,
+      debouncedSearch,
+      page,
+      numberOfItems,
+      effectiveCollection,
+      effectiveMinPrice,
+      priceRange.maxPrice,
+      newNFT,
+    ]
+  );
 
   useEffect(() => {
-    const fetchCollections = async () => {
-      const collections = await algoliaGetCollectionList();
-      console.log("collections", collections);
-      setCollections(collections);
+    void fetchTokenList(refreshCounter + favoriteVersion);
+    return () => {
+      // Invalidate in-flight requests on unmount or dependency change
+      requestIdRef.current += 1;
     };
-    fetchCollections();
-  }, []);
+  }, [fetchTokenList, refreshCounter, favoriteVersion]);
+
+  // Paginate static nfts list if provided
+  const displayedItems = useMemo(() => {
+    if (!nfts) return items;
+    const start = (page - 1) * numberOfItems;
+    return items.slice(start, start + numberOfItems);
+  }, [nfts, items, page, numberOfItems]);
+
+  const effectiveTotalPages = nfts
+    ? Math.ceil(items.length / numberOfItems)
+    : totalPages;
+
+  const hasActiveFilters =
+    activeCategory !== "all" ||
+    Boolean(selectedCollection) ||
+    onSale ||
+    newNFT ||
+    priceRange.minPrice !== undefined ||
+    priceRange.maxPrice !== undefined ||
+    search.trim().length > 0 ||
+    debouncedSearch.trim().length > 0;
+
+  const resetAllFilters = () => {
+    setActiveCategory("all");
+    setSelectedCollection(undefined);
+    setOnSale(false);
+    setNewNFT(false);
+    setPriceRange({});
+    setSearch("");
+    prevDebouncedSearchRef.current = "";
+    setDebouncedSearch("");
+    setPage(1);
+  };
 
   return (
-    <>
-      {isAvailable && (
-        <section className={`${collectionAddress || nfts ? "" : "py-32"}`}>
-          <div className="ml-20 mr-20">
-            {title && (
-              <h2 className="mb-8 text-center font-display text-5xl text-jacarta-700 dark:text-white">
-                {showIcon && (
-                  <span
-                    className="mr-3 inline-block h-8 w-8 bg-contain bg-center text-xl"
-                    style={{
-                      backgroundImage:
-                        "url(https://cdn.jsdelivr.net/npm/emoji-datasource-apple@7.0.2/img/apple/64/26a1.png)",
-                    }}
-                  ></span>
-                )}
-                {title}
-              </h2>
+    <section
+      className={collectionAddress || nfts ? "py-6" : "pb-16 pt-28 sm:pt-32"}
+    >
+      <div className="container">
+        {title && (
+          <h1 className="mb-8 text-center font-display text-4xl text-jacarta-700 dark:text-white sm:text-5xl">
+            {title}
+          </h1>
+        )}
+
+        {!hideSidebar && (
+          <div className="mb-6 flex flex-wrap items-center justify-between gap-4">
+            {!hideFilters ? (
+              <fieldset className="flex flex-wrap items-center gap-2 border-0 p-0">
+                <legend className="sr-only">Filter NFTs</legend>
+                {(
+                  [
+                    { id: "all", label: "All", Icon: null },
+                    { id: "owned", label: "My NFTs", Icon: Sparkles },
+                    {
+                      id: "issued",
+                      label: "Collections I created",
+                      Icon: Layers,
+                    },
+                    { id: "favorites", label: "Favorites", Icon: Heart },
+                  ] as const
+                ).map(({ id, label, Icon }) => {
+                  const selected = activeCategory === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      aria-pressed={selected}
+                      onClick={() => handleSelectCategory(id)}
+                      className={`inline-flex h-10 items-center gap-1.5 rounded-lg border px-4 font-display text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                        selected
+                          ? "border-accent bg-accent text-white"
+                          : "border-jacarta-100 bg-white text-jacarta-700 hover:border-accent hover:text-accent dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:hover:text-accent-light"
+                      }`}
+                    >
+                      {Icon && (
+                        <Icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                      )}
+                      <span>{label}</span>
+                    </button>
+                  );
+                })}
+              </fieldset>
+            ) : (
+              <div />
             )}
-            {hideSidebar !== true && (
-              <div className="mb-8 flex flex-wrap items-center justify-end">
-                {hideFilters !== true && (
-                  <ul className="flex flex-wrap items-center">
-                    <li className="my-1 mr-2.5">
-                      <div
-                        onClick={() => setCategories(initialCategories)}
-                        className={`  ${
-                          categories.every(
-                            (category) => category.selected === false
-                          )
-                            ? "bg-jacarta-100"
-                            : "bg-white"
-                        }  ${
-                          categories.every(
-                            (category) => category.selected === false
-                          )
-                            ? "dark:bg-jacarta-600"
-                            : "dark:bg-jacarta-900"
-                        } cursor-pointer group flex h-9 items-center rounded-lg border border-jacarta-100  px-4 font-display text-sm font-semibold text-jacarta-500 transition-colors hover:border-transparent hover:bg-accent hover:text-white dark:border-jacarta-600  dark:text-white dark:hover:border-transparent dark:hover:bg-accent dark:hover:text-white`}
-                      >
-                        All
-                      </div>
-                    </li>
-                    {categories.map((elm, i) => (
-                      <li
-                        onClick={() =>
-                          setCategories((prev) => {
-                            const newCategories = prev.map(
-                              (category, index) => {
-                                if (index === i) {
-                                  return {
-                                    ...category,
-                                    selected: !category.selected,
-                                  };
-                                }
-                                return category;
-                              }
-                            );
-                            if (DEBUG)
-                              console.log("New categories", newCategories);
-                            return newCategories;
-                          })
-                        }
-                        key={i}
-                        className="my-1 mr-2.5"
-                      >
-                        <div
-                          className={`  ${
-                            categories[i].selected
-                              ? "bg-jacarta-100"
-                              : "bg-white"
-                          }  ${
-                            categories[i].selected
-                              ? "dark:bg-jacarta-600"
-                              : "dark:bg-jacarta-900"
-                          } cursor-pointer group flex h-9 items-center rounded-lg border border-jacarta-100  px-4 font-display text-sm font-semibold text-jacarta-500 transition-colors hover:border-transparent hover:bg-accent hover:text-white dark:border-jacarta-600  dark:text-white dark:hover:border-transparent dark:hover:bg-accent dark:hover:text-white`}
-                        >
-                          <svg
-                            xmlns="http://www.w3.org/2000/svg"
-                            viewBox="0 0 25 28"
-                            width="24"
-                            height="24"
-                            className="mr-1 h-4 w-4 fill-jacarta-700 transition-colors group-hover:fill-white dark:fill-jacarta-100"
-                          >
-                            <path fill="none" d="M0 0h24v24H0z" />
-                            <path d={elm.icon} />
-                          </svg>
-                          <span>{elm.name}</span>
-                        </div>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-                <div className="flex items-center gap-2 my-1">
-                  <button
-                    onClick={() => setRefreshCounter(refreshCounter + 1)}
-                    className="flex h-9 w-9 items-center justify-center rounded-lg border border-jacarta-100 bg-white hover:border-transparent hover:bg-accent hover:text-white dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-transparent dark:hover:bg-accent"
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 24 24"
-                      width="24"
-                      height="24"
-                      className="h-4 w-4 fill-jacarta-700 group-hover:fill-white dark:fill-jacarta-100"
-                    >
-                      <path fill="none" d="M0 0h24v24H0z" />
-                      <path d="M5.463 4.433A9.961 9.961 0 0 1 12 2c5.523 0 10 4.477 10 10 0 2.136-.67 4.116-1.81 5.74L17 12h3A8 8 0 0 0 6.46 6.228l-.997-1.795zm13.074 15.134A9.961 9.961 0 0 1 12 22C6.477 22 2 17.523 2 12c0-2.136.67-4.116 1.81-5.74L7 12H4a8 8 0 0 0 13.54 5.772l.997 1.795z" />
-                    </svg>
-                  </button>
 
-                  <div className="dropdown my-1 cursor-pointer">
-                    <div
-                      className="dropdown-toggle inline-flex w-48 items-center justify-between rounded-lg border border-jacarta-100 bg-white py-2 px-3 text-sm dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white"
-                      role="button"
-                      id="numberOfItems"
-                      data-bs-toggle="dropdown"
-                      aria-expanded="false"
-                    >
-                      <span className="font-display">{numberOfItems}</span>
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 24 24"
-                        width="24"
-                        height="24"
-                        className="h-4 w-4 fill-jacarta-500 dark:fill-white"
-                      >
-                        <path fill="none" d="M0 0h24v24H0z" />
-                        <path d="M12 13.172l4.95-4.95 1.414 1.414L12 16 5.636 9.636 7.05 8.222z" />
-                      </svg>
-                    </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setRefreshCounter((c) => c + 1)}
+                aria-label="Refresh NFT list"
+                className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-jacarta-100 bg-white text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-accent-light"
+              >
+                <RefreshCw className="h-4 w-4" aria-hidden="true" />
+              </button>
 
-                    <div
-                      className="dropdown-menu z-10 hidden min-w-[220px] whitespace-nowrap rounded-xl bg-white py-4 px-2 text-left shadow-xl dark:bg-jacarta-800"
-                      aria-labelledby="numberOfItems"
-                    >
-                      <span className="block px-5 py-2 font-display text-sm font-semibold text-jacarta-300">
-                        Number of items
-                      </span>
-                      {listOfNumberOfItems.map((elm, i) => (
-                        <button
-                          onClick={() => setNumberOfItems(elm)}
-                          key={i}
-                          className={
-                            numberOfItems == elm
-                              ? "dropdown-item flex w-full items-center justify-between rounded-xl px-5 py-2 text-left font-display text-sm text-jacarta-700 transition-colors hover:bg-jacarta-50 dark:text-white dark:hover:bg-jacarta-600"
-                              : "dropdown-item flex w-full items-center justify-between rounded-xl px-5 py-2 text-left font-display text-sm transition-colors hover:bg-jacarta-50 dark:text-white dark:hover:bg-jacarta-600"
-                          }
-                        >
-                          {elm}
-                          {numberOfItems == elm && (
-                            <svg
-                              xmlns="http://www.w3.org/2000/svg"
-                              viewBox="0 0 24 24"
-                              width="24"
-                              height="24"
-                              className="mb-[3px] h-4 w-4 fill-accent"
-                            >
-                              <path fill="none" d="M0 0h24v24H0z" />
-                              <path d="M10 15.172l9.192-9.193 1.415 1.414L10 18l-6.364-6.364 1.414-1.414z" />
-                            </svg>
-                          )}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
+              <Select
+                value={String(numberOfItems)}
+                onValueChange={(val) => {
+                  const parsed = Number(val);
+                  if (Number.isFinite(parsed) && parsed > 0) {
+                    setNumberOfItems(parsed);
+                    setPage(1);
+                  }
+                }}
+              >
+                <SelectTrigger
+                  aria-label="Items per page"
+                  className="w-36 font-display"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {NUMBER_OF_ITEMS_OPTIONS.map((opt) => (
+                    <SelectItem key={opt} value={String(opt)}>
+                      {opt} per page
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+        )}
+
+        <div className="mt-4 lg:flex lg:items-start">
+          {!hideSidebar && (
+            <Sidebar
+              collections={collections}
+              collectionsTruncated={collectionsTruncated}
+              selectedCollection={selectedCollection}
+              setSelectedCollection={handleSelectCollection}
+              onSale={onSale}
+              newNFT={newNFT}
+              minPrice={priceRange.minPrice}
+              maxPrice={priceRange.maxPrice}
+              setOnSale={handleSetOnSale}
+              setNewNFT={handleSetNewNFT}
+              setPriceRange={handleSetPriceRange}
+            />
+          )}
+
+          <div className="min-w-0 flex-1" aria-live="polite">
+            {issuedTruncated && !isLoading && (
+              <div className="mb-6 rounded-xl border border-amber-300 bg-amber-50 p-3.5 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100">
+                Showing NFTs from your first 50 collections. Select a specific
+                collection from the sidebar or search to view others.
               </div>
             )}
 
-            <div className="lg:flex mt-6">
-              {/* Sidebar */}
-              {hideSidebar !== true && (
-                <Sidebar
-                  collections={collections}
-                  selectedCollection={selectedCollection}
-                  setSelectedCollection={setListSelectedCollection}
-                  onSale={onSale}
-                  newNFT={newNFT}
-                  minPrice={minPrice}
-                  maxPrice={maxPrice}
-                  setOnSale={setOnSale}
-                  setNewNFT={setNewNFT}
-                  setMinPrice={setMinPrice}
-                  setMaxPrice={setMaxPrice}
-                  setPriceRange={setPriceRange}
-                />
-              )}
-              {/* end sidebar */}
-              {/* Content */}
-              <div className="grid grid-cols-1 gap-[1.875rem] md:grid-cols-2 lg:grid-cols-4">
-                {itemsToDisplay.map((elm, i) => (
-                  <article key={i}>
-                    <div className="block rounded-2.5xl border border-jacarta-100 bg-white p-[1.1875rem] transition-shadow hover:shadow-lg dark:border-jacarta-700 dark:bg-jacarta-700">
-                      <figure className="relative">
-                        <Link
-                          href={`/nft/${elm.collectionAddress}/${elm.tokenAddress}`}
-                          className="block w-full h-full"
-                        >
-                          {/* <Image
-                          width={0}
-                          height={0}
-                          sizes="100vw"
-                          style={{
-                            width: "100%",
-                            height: "100%",
-                            objectFit: "contain",
-                            objectPosition: "top",
-                          }}
-                          src={elm.image ?? "/launchpad.png"}
-                          alt="token image"
-                          className="rounded-[0.625rem]"
-                          loading="lazy"
-                          crossOrigin="anonymous"
-                        /> */}
-                          <Image
-                            width={230}
-                            height={230}
-                            src={elm.image ?? "/launchpad.png"}
-                            alt="token 5"
-                            className="w-full rounded-[0.625rem]"
-                            loading="lazy"
-                            crossOrigin="anonymous"
-                          />
-                        </Link>
-                        <div className="absolute top-3 right-3 flex items-center space-x-1 rounded-md bg-white p-2 dark:bg-jacarta-700">
-                          <span
-                            onClick={() =>
-                              addLike(elm.collectionAddress, elm.tokenAddress)
-                            }
-                            className={`js-likes relative cursor-pointer before:absolute before:h-4 before:w-4 before:bg-[url('../img/heart-fill.svg')] before:bg-cover before:bg-center before:bg-no-repeat before:opacity-0 ${
-                              isLiked(elm.tokenAddress)
-                                ? "js-likes--active"
-                                : ""
-                            }`}
-                            // data-tippy-content="Favorite"
-                          >
-                            <svg
-                              xmlns="http://www.w3.org/2000/svg"
-                              viewBox="0 0 24 24"
-                              width="24"
-                              height="24"
-                              className="h-4 w-4 fill-jacarta-500 hover:fill-red dark:fill-jacarta-200 dark:hover:fill-red"
-                            >
-                              <path fill="none" d="M0 0H24V24H0z" />
-                              <path d="M12.001 4.529c2.349-2.109 5.979-2.039 8.242.228 2.262 2.268 2.34 5.88.236 8.236l-8.48 8.492-8.478-8.492c-2.104-2.356-2.025-5.974.236-8.236 2.265-2.264 5.888-2.34 8.244-.228zm6.826 1.641c-1.5-1.502-3.92-1.563-5.49-.153l-1.335 1.198-1.336-1.197c-1.575-1.412-3.99-1.35-5.494.154-1.49 1.49-1.565 3.875-.192 5.451L12 18.654l7.02-7.03c1.374-1.577 1.299-3.959-.193-5.454z" />
-                            </svg>
-                          </span>
-                          {/* <span className="text-sm dark:text-jacarta-200">
-                      {elm.likes}
-                    </span> */}
-                          <span className="text-sm dark:text-jacarta-200">
-                            {state.likes[elm.tokenAddress] ?? ""}
-                          </span>
-                        </div>
-                      </figure>
-                      <div className="mt-7 flex items-center justify-between">
-                        <Link
-                          href={`/nft/${elm.collectionAddress}/${elm.tokenAddress}`}
-                          className="flex"
-                        >
-                          <span className="font-display text-base text-jacarta-700 hover:text-accent dark:text-white  float-left">
-                            <Highlight item={elm} attribute="name" />
-                          </span>
-                        </Link>
+            {errorMessage && (
+              <div
+                role="alert"
+                className="mb-6 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red/30 bg-red/10 p-4 text-sm text-jacarta-700 dark:text-white"
+              >
+                <span>{errorMessage}</span>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setRefreshCounter((c) => c + 1)}
+                >
+                  Retry
+                </Button>
+              </div>
+            )}
 
-                        <span className="mr-1 text-jacarta-700 dark:text-jacarta-200 float-right">
-                          {elm.price ? elm.price.toString() + ` MINA` : ""}
-                        </span>
-
-                        {/* <div className="dropup rounded-full hover:bg-jacarta-100 dark:hover:bg-jacarta-600">
-                        <a
-                          href="#"
-                          className="dropdown-toggle inline-flex h-8 w-8 items-center justify-center text-sm"
-                          role="button"
-                          id="itemActions"
-                          data-bs-toggle="dropdown"
-                          aria-expanded="false"
-                        >
-                          <svg
-                            width="16"
-                            height="4"
-                            viewBox="0 0 16 4"
-                            fill="none"
-                            xmlns="http://www.w3.org/2000/svg"
-                            className="fill-jacarta-500 dark:fill-jacarta-200"
-                          >
-                            <circle cx="2" cy="2" r="2" />
-                            <circle cx="8" cy="2" r="2" />
-                            <circle cx="14" cy="2" r="2" />
-                          </svg>
-                        </a>
-                        <div
-                          className="dropdown-menu dropdown-menu-end z-10 hidden min-w-[200px] whitespace-nowrap rounded-xl bg-white py-4 px-2 text-left shadow-xl dark:bg-jacarta-800"
-                          aria-labelledby="itemActions"
-                        >
-                          <button className="block w-full rounded-xl px-5 py-2 text-left font-display text-sm font-semibold transition-colors hover:bg-jacarta-50 dark:text-white dark:hover:bg-jacarta-600">
-                            New bid
-                          </button>
-                          <hr className="my-2 mx-4 h-px border-0 bg-jacarta-100 dark:bg-jacarta-600" />
-                          <button className="block w-full rounded-xl px-5 py-2 text-left font-display text-sm font-semibold transition-colors hover:bg-jacarta-50 dark:text-white dark:hover:bg-jacarta-600">
-                            Refresh Metadata
-                          </button>
-                          <button className="block w-full rounded-xl px-5 py-2 text-left font-display text-sm font-semibold transition-colors hover:bg-jacarta-50 dark:text-white dark:hover:bg-jacarta-600">
-                            Share
-                          </button>
-                          <button className="block w-full rounded-xl px-5 py-2 text-left font-display text-sm font-semibold transition-colors hover:bg-jacarta-50 dark:text-white dark:hover:bg-jacarta-600">
-                            Report
-                          </button>
-                        </div>
-                      </div>*/}
-                      </div>
-
-                      <div className="mt-2 text-sm">
-                        <Link
-                          href={`/collection/${(elm as any).collectionAddress}`}
-                          className="flex hover:text-accent"
-                        >
-                          <span className="mr-1 text-jacarta-700 dark:text-jacarta-200 float-left">
-                            Collection:{" "}
-                            <Highlight item={elm} attribute="collectionName" />
-                          </span>
-                        </Link>
-                      </div>
-
-                      <div className="mt-2 flex items-center justify-between">
-                        {/* <button
-                        className="font-display text-sm font-semibold text-accent"
-                        data-bs-toggle="modal"
-                        data-bs-target="#buyNowModal"
-                      >
-                        Buy now
-                      </button> */}
-                        {/* <Link
-                        href={`/nft/${elm.tokenAddress}`}
-                        className="group flex items-center"
-                      >
-                        <svg
-                          xmlns="http://www.w3.org/2000/svg"
-                          viewBox="0 0 24 24"
-                          width="24"
-                          height="24"
-                          className="mr-1 mb-[3px] h-4 w-4 fill-jacarta-500 group-hover:fill-accent dark:fill-jacarta-200"
-                        >
-                          <path fill="none" d="M0 0h24v24H0z" />
-                          <path d="M12 13.172l4.95-4.95 1.414 1.414L12 16 5.636 9.636 7.05 8.222z" />
-                        </svg>
-                        <span className=" rtl:mr-1 font-display text-sm font-semibold group-hover:text-accent dark:text-jacarta-200">
-                          View History
-                        </span>
-                      </Link> */}
-                      </div>
-                    </div>
-                  </article>
+            {isLoading ? (
+              <NftCardSkeletonGrid count={hideSidebar ? 4 : 8} />
+            ) : displayedItems.length === 0 ? (
+              <div className="rounded-2xl border border-jacarta-100 bg-white px-6 py-14 text-center dark:border-jacarta-600 dark:bg-jacarta-800">
+                <p className="font-display text-lg text-jacarta-700 dark:text-white">
+                  {activeCategory === "favorites"
+                    ? "No favorite NFTs yet"
+                    : "No NFTs found"}
+                </p>
+                <p className="mt-2 text-sm text-jacarta-500 dark:text-jacarta-300">
+                  {activeCategory === "favorites"
+                    ? "Click the heart button on any NFT card to save it to your browser favorites."
+                    : hasActiveFilters
+                      ? "Try clearing one or more filters or adjusting your search query."
+                      : "There are no NFTs to display here right now."}
+                </p>
+                {hasActiveFilters && (
+                  <div className="mt-5">
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={resetAllFilters}
+                    >
+                      Reset filters
+                    </Button>
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div
+                className={`grid grid-cols-1 gap-6 sm:grid-cols-2 ${
+                  hideSidebar
+                    ? "md:grid-cols-3 lg:grid-cols-4"
+                    : "lg:grid-cols-3 xl:grid-cols-4"
+                }`}
+              >
+                {displayedItems.map((elm) => (
+                  <NftCard
+                    key={`${elm.collectionAddress}:${elm.tokenAddress}`}
+                    item={elm}
+                    searchQuery={debouncedSearch}
+                  />
                 ))}
               </div>
-            </div>
-            <Pagination page={page} setPage={setPage} totalPages={totalPages} />
+            )}
+
+            {!isLoading && (displayedItems.length > 0 || page > 1) && (
+              <Pagination
+                page={page}
+                setPage={setPage}
+                totalPages={Math.max(effectiveTotalPages, page > 1 ? page : 0)}
+              />
+            )}
           </div>
-        </section>
-      )}
-      {!isAvailable && <NotAvailable />}
-    </>
+        </div>
+      </div>
+    </section>
   );
 }

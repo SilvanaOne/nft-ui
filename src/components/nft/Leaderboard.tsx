@@ -1,19 +1,18 @@
 "use client";
+
+import type { CollectionInfo } from "@silvana-one/api";
+import { Layers, Users } from "lucide-react";
 import Link from "next/link";
-import { useEffect, useState } from "react";
-import { explorerTransactionUrl, getChain } from "@/lib/chain";
-import { unavailableCountry } from "@/lib/availability";
-import NotAvailable from "@/components/pages/NotAvailable";
-import { Loading } from "./Loading";
-import { CollectionInfo } from "@silvana-one/api";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { TableRowsSkeleton } from "@/components/ui/skeleton";
+import { useTokenDetails } from "@/context/details";
 import {
-  algoliaGetCollection,
   algoliaGetCollectionLeaderBoard,
+  algoliaGetCollectionList,
   algoliaGetUsersLeaderBoard,
 } from "@/lib/search";
-import { useTokenDetails } from "@/context/details";
-
-const chain = getChain();
+import { shortenString } from "@/lib/short";
 
 export interface LeaderboardItem {
   name?: string;
@@ -21,214 +20,246 @@ export interface LeaderboardItem {
   count: number;
 }
 
-export const activity = [
-  {
-    id: 1,
-    action: "Collections",
-    filter: "collections",
-    svgPath: `M6.5 2h11a1 1 0 0 1 .8.4L21 6v15a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V6l2.7-3.6a1 1 0 0 1 .8-.4zM19 8H5v12h14V8zm-.5-2L17 4H7L5.5 6h13zM9 10v2a3 3 0 0 0 6 0v-2h2v2a5 5 0 0 1-10 0v-2h2z`,
-  },
-  {
-    id: 2,
-    action: "Users",
-    filter: "users",
-    svgPath: `M16.05 12.05L21 17l-4.95 4.95-1.414-1.414 2.536-2.537L4 18v-2h13.172l-2.536-2.536 1.414-1.414zm-8.1-10l1.414 1.414L6.828 6 20 6v2H6.828l2.536 2.536L7.95 11.95 3 7l4.95-4.95z`,
-  },
-];
-
 export function Leaderboard() {
-  const [filterAction, setfilterAction] = useState<"collections" | "users">(
+  const [filterAction, setFilterAction] = useState<"collections" | "users">(
     "collections"
   );
-  const [isAvailable, setIsAvailable] = useState<boolean>(!unavailableCountry);
-  const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isLoading, setIsLoading] = useState(true);
+  const [collectionsError, setCollectionsError] = useState<string | undefined>(
+    undefined
+  );
+  const [usersError, setUsersError] = useState<string | undefined>(undefined);
   const [collections, setCollections] = useState<LeaderboardItem[]>([]);
   const [users, setUsers] = useState<LeaderboardItem[]>([]);
   const { state, dispatch } = useTokenDetails();
-
-  const setCollection = (info: CollectionInfo) =>
-    dispatch({
-      type: "SET_COLLECTION_INFO",
-      payload: { collectionAddress: info.collectionAddress, info },
-    });
+  const collectionsCacheRef = useRef(state.collections);
+  collectionsCacheRef.current = state.collections;
+  const requestIdRef = useRef(0);
+  const isMountedRef = useRef(true);
 
   useEffect(() => {
-    const fetchCollections = async () => {
-      const collections = await algoliaGetCollectionLeaderBoard();
-      setCollections(
-        collections.map((collection) => ({
-          address: collection.collectionAddress,
-          count: collection.minted,
-          name: state.collections?.[collection.collectionAddress]?.info
-            ?.collectionName,
-        }))
-      );
-      for (const collection of collections) {
-        if (
-          !state.collections?.[collection.collectionAddress]?.info
-            ?.collectionName
-        ) {
-          const collectionInfo = await algoliaGetCollection({
-            collectionAddress: collection.collectionAddress,
-          });
-          if (collectionInfo) {
-            setCollection(collectionInfo);
-            setCollections((prev) =>
-              [
-                ...prev.filter(
-                  (c) => c.address !== collection.collectionAddress
-                ),
-                {
-                  address: collection.collectionAddress,
-                  count: collection.minted,
-                  name: collectionInfo?.collectionName,
-                },
-              ].sort((a, b) => b.count - a.count)
-            );
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      requestIdRef.current += 1;
+    };
+  }, []);
+
+  const setCollection = useCallback(
+    (info: CollectionInfo) =>
+      dispatch({
+        type: "SET_COLLECTION_INFO",
+        payload: { collectionAddress: info.collectionAddress, info },
+      }),
+    [dispatch]
+  );
+
+  const loadLeaderboard = useCallback(async () => {
+    const reqId = ++requestIdRef.current;
+    const isStale = () => !isMountedRef.current || requestIdRef.current !== reqId;
+
+    setIsLoading(true);
+    setCollectionsError(undefined);
+    setUsersError(undefined);
+
+    try {
+      const [collectionsRes, usersRes, collectionListRes] = await Promise.all([
+        algoliaGetCollectionLeaderBoard(),
+        algoliaGetUsersLeaderBoard(),
+        algoliaGetCollectionList(),
+      ]);
+
+      if (isStale()) return;
+
+      const cached = collectionsCacheRef.current;
+      const nameMap = new Map<string, string>();
+      if (collectionListRes.ok) {
+        for (const info of collectionListRes.collections) {
+          setCollection(info);
+          if (info.collectionName) {
+            nameMap.set(info.collectionAddress, info.collectionName);
           }
         }
       }
-    };
-    const fetchUsers = async () => {
-      const users = await algoliaGetUsersLeaderBoard();
-      setUsers(
-        users.map((user) => ({
+
+      if (collectionsRes.ok) {
+        const initialCollections: LeaderboardItem[] = collectionsRes.items
+          .map((col) => ({
+            address: col.collectionAddress,
+            count: col.minted,
+            name:
+              cached?.[col.collectionAddress]?.info?.collectionName ??
+              nameMap.get(col.collectionAddress),
+          }))
+          .sort((a, b) => b.count - a.count);
+        setCollections(initialCollections);
+      } else {
+        setCollections([]);
+        setCollectionsError(
+          collectionsRes.error || "Could not load collection leaderboard."
+        );
+      }
+
+      if (usersRes.ok) {
+        const initialUsers: LeaderboardItem[] = usersRes.items.map((user) => ({
           address: user.userAddress,
           count: user.owned,
-        }))
-      );
-    };
-    fetchCollections();
-    fetchUsers();
-    setIsLoading(false);
-  }, []);
+        }));
+        setUsers(initialUsers);
+      } else {
+        setUsers([]);
+        setUsersError(usersRes.error || "Could not load user leaderboard.");
+      }
+
+      setIsLoading(false);
+    } catch {
+      if (!isStale()) {
+        setCollectionsError("Could not load leaderboard data.");
+        setUsersError("Could not load leaderboard data.");
+        setIsLoading(false);
+      }
+    }
+  }, [setCollection]);
+
+  useEffect(() => {
+    void loadLeaderboard();
+  }, [loadLeaderboard]);
+
+  const activeRows = filterAction === "collections" ? collections : users;
+  const activeError =
+    filterAction === "collections" ? collectionsError : usersError;
 
   return (
-    <>
-      {isAvailable && (
-        <section className="mt-32 max-w-5xl mx-auto flex items-center justify-center h-full">
-          <div className="ml-20 mr-20 w-full">
-            <h2 className="mb-8 text-center font-display text-5xl text-jacarta-700 dark:text-white">
-              Leaderboard
-            </h2>
-            <div className="border border-b-0 border-jacarta-100 bg-light-base px-4 pt-5 pb-2.5 dark:border-jacarta-600 dark:bg-jacarta-700">
-              <div className="flex flex-wrap">
-                {activity.map((elm, i) => (
-                  <button
-                    key={i}
-                    onClick={() =>
-                      setfilterAction(elm.filter as "collections" | "users")
-                    }
-                    className={
-                      filterAction === elm.filter
-                        ? "mr-2.5 mb-2.5 inline-flex items-center rounded-xl border border-transparent bg-accent px-4 py-3 hover:bg-accent-dark dark:hover:bg-accent-dark fill-white"
-                        : "group mr-2.5 mb-2.5 inline-flex items-center rounded-xl border border-jacarta-100 bg-white px-4 py-3 hover:border-transparent hover:bg-accent hover:text-white dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-transparent dark:hover:bg-accent hover:fill-white dark:fill-white "
-                    }
-                  >
-                    <svg
-                      xmlns="http://www.w3.org/2000/svg"
-                      viewBox="0 0 24 24"
-                      width="24"
-                      height="24"
-                      className={`mr-2 h-4 w-4  `}
-                    >
-                      <path fill="none" d="M0 0h24v24H0z"></path>
-                      <path d={elm.svgPath}></path>
-                    </svg>
-                    <span
-                      className={`text-2xs font-medium ${
-                        filterAction === elm.filter ? "text-white" : ""
-                      } `}
-                    >
-                      {elm.action}
-                    </span>
-                  </button>
-                ))}
-              </div>
-            </div>
+    <section className="py-12 sm:py-16">
+      <div className="container max-w-5xl">
+        <h1 className="mb-8 text-center font-display text-4xl text-jacarta-700 dark:text-white sm:text-5xl">
+          Leaderboard
+        </h1>
 
+        <fieldset className="flex flex-wrap gap-2 rounded-t-xl border border-jacarta-100 bg-light-base p-4 dark:border-jacarta-600 dark:bg-jacarta-800">
+          <legend className="sr-only">Leaderboard view</legend>
+          <button
+            type="button"
+            aria-pressed={filterAction === "collections"}
+            onClick={() => setFilterAction("collections")}
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+              filterAction === "collections"
+                ? "border-accent bg-accent text-white"
+                : "border-jacarta-100 bg-white text-jacarta-700 hover:border-accent hover:text-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-accent-light"
+            }`}
+          >
+            <Layers className="h-4 w-4" aria-hidden="true" />
+            <span>Collections</span>
+          </button>
+
+          <button
+            type="button"
+            aria-pressed={filterAction === "users"}
+            onClick={() => setFilterAction("users")}
+            className={`inline-flex items-center gap-2 rounded-lg border px-4 py-2.5 text-sm font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+              filterAction === "users"
+                ? "border-accent bg-accent text-white"
+                : "border-jacarta-100 bg-white text-jacarta-700 hover:border-accent hover:text-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-accent-light"
+            }`}
+          >
+            <Users className="h-4 w-4" aria-hidden="true" />
+            <span>Users</span>
+          </button>
+        </fieldset>
+
+        <div aria-live="polite">
+          {activeError && (
             <div
-              role="table"
-              className="scrollbar-custom max-h-72 w-full overflow-y-auto rounded-lg rounded-tl-none border border-jacarta-100 bg-white text-sm dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white"
+              role="alert"
+              className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red/30 bg-red/10 p-4 text-sm text-jacarta-700 dark:text-white"
             >
-              <div
-                className="sticky top-0 flex bg-light-base dark:bg-jacarta-600"
-                role="row"
+              <span>{activeError}</span>
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => void loadLeaderboard()}
               >
-                <div className="w-[60%] py-2 px-4" role="columnheader">
-                  <span className="w-full overflow-hidden text-ellipsis text-jacarta-700 dark:text-jacarta-100">
-                    {filterAction === "collections" ? "Collection" : "User"}
-                  </span>
-                </div>
-                <div className="w-[20%] py-2 px-4" role="columnheader">
-                  <span className="w-full overflow-hidden text-ellipsis text-jacarta-700 dark:text-jacarta-100">
-                    Position
-                  </span>
-                </div>
-                <div className="w-[20%] py-2 px-4" role="columnheader">
-                  <span className="w-full overflow-hidden text-ellipsis text-jacarta-700 dark:text-jacarta-100">
-                    Number of NFTs
-                  </span>
-                </div>
-              </div>
-              {isLoading ? (
-                <Loading />
-              ) : (
-                (filterAction === "collections" ? collections : users).map(
-                  (elm, i) => (
-                    <div key={i} className="flex" role="row">
-                      <div
-                        className="flex w-[60%] items-center border-t border-jacarta-100 py-4 px-4 dark:border-jacarta-600"
-                        role="cell"
-                      >
+                Retry
+              </Button>
+            </div>
+          )}
+
+          {isLoading ? (
+            <div className="mt-4">
+              <TableRowsSkeleton rows={6} />
+            </div>
+          ) : activeError ? null : activeRows.length === 0 ? (
+            <div className="rounded-b-xl border border-t-0 border-jacarta-100 bg-white p-10 text-center text-sm text-jacarta-500 dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-jacarta-300">
+              No leaderboard entries available yet.
+            </div>
+          ) : (
+            <div className="scrollbar-custom max-h-[32rem] w-full overflow-x-auto overflow-y-auto rounded-b-xl border border-t-0 border-jacarta-100 bg-white text-sm dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white">
+              <table className="w-full border-collapse text-left">
+                <thead className="sticky top-0 bg-light-base dark:bg-jacarta-700">
+                  <tr>
+                    <th
+                      scope="col"
+                      className="w-16 px-4 py-3 font-display font-semibold text-jacarta-700 dark:text-jacarta-100"
+                    >
+                      #
+                    </th>
+                    <th
+                      scope="col"
+                      className="px-4 py-3 font-display font-semibold text-jacarta-700 dark:text-jacarta-100"
+                    >
+                      {filterAction === "collections" ? "Collection" : "User"}
+                    </th>
+                    <th
+                      scope="col"
+                      className="w-28 px-4 py-3 text-right font-display font-semibold text-jacarta-700 dark:text-jacarta-100"
+                    >
+                      NFTs
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-jacarta-100 dark:divide-jacarta-600">
+                  {activeRows.map((elm, index) => (
+                    <tr key={elm.address}>
+                      <td className="whitespace-nowrap px-4 py-3.5 font-semibold tabular-nums text-green-700 dark:text-green-400">
+                        {index + 1}
+                      </td>
+                      <td className="px-4 py-3.5">
                         <Link
                           href={`/${
                             filterAction === "collections"
                               ? "collection"
                               : "user"
                           }/${elm.address}`}
-                          className="text-accent hover:underline"
+                          className={`text-accent hover:underline dark:text-accent-light ${
+                            elm.name ? "font-medium" : "font-mono text-xs sm:text-sm"
+                          }`}
+                          title={elm.address}
                         >
-                          {elm.name ?? elm.address}
+                          {elm.name ? (
+                            elm.name
+                          ) : (
+                            <>
+                              <span className="sm:hidden">
+                                {shortenString(elm.address, 18)}
+                              </span>
+                              <span className="hidden break-all sm:inline">
+                                {elm.address}
+                              </span>
+                            </>
+                          )}
                         </Link>
-                      </div>
-                      <div
-                        className="flex w-[20%] items-center whitespace-nowrap border-t border-jacarta-100 py-4 px-4 dark:border-jacarta-600"
-                        role="cell"
-                      >
-                        <span className="text-sm font-medium tracking-tight text-green">
-                          {i + 1}
-                        </span>
-                      </div>
-                      {/* <div
-                    className="flex w-[44%] items-center border-t border-jacarta-100 py-4 px-4 dark:border-jacarta-600"
-                    role="cell"
-                  >
-                    <Link
-                      href={`${explorerTransactionUrl()}${elm.hash}`}
-                      className="text-accent hover:underline"
-                      target="_blank"
-                      rel="noopener noreferrer"
-                    >
-                      {elm.hash}
-                    </Link>
-                  </div> */}
-
-                      <div
-                        className="flex w-[20%] items-center border-t border-jacarta-100 py-4 px-4 dark:border-jacarta-600"
-                        role="cell"
-                      >
-                        <span className="mr-1">{elm.count}</span>
-                      </div>
-                    </div>
-                  )
-                )
-              )}
+                      </td>
+                      <td className="whitespace-nowrap px-4 py-3.5 text-right font-medium tabular-nums text-jacarta-700 dark:text-white">
+                        {elm.count}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
             </div>
-          </div>
-        </section>
-      )}
-      {!isAvailable && <NotAvailable />}
-    </>
+          )}
+        </div>
+      </div>
+    </section>
   );
 }
