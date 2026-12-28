@@ -318,6 +318,13 @@ export async function serverGetCollectionHolders(params: {
   }
 }
 
+function isAlgoliaNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { status?: unknown; statusCode?: unknown };
+  const code = candidate.status ?? candidate.statusCode;
+  return Number(code) === 404;
+}
+
 export async function serverGetCollection(params: {
   collectionAddress: string;
 }): Promise<{ ok: boolean; collection?: CollectionInfo; error?: string }> {
@@ -341,7 +348,9 @@ export async function serverGetCollection(params: {
     });
     return { ok: true, collection: result as unknown as CollectionInfo };
   } catch (error: unknown) {
-    logSearchError("serverGetCollection failed", error);
+    if (!isAlgoliaNotFoundError(error)) {
+      logSearchError("serverGetCollection failed", error);
+    }
     return { ok: false, error: "Could not load collection." };
   }
 }
@@ -371,7 +380,9 @@ export async function serverGetNFT(params: {
     });
     return { ok: true, nft: result as unknown as NftInfo };
   } catch (error: unknown) {
-    logSearchError("serverGetNFT failed", error);
+    if (!isAlgoliaNotFoundError(error)) {
+      logSearchError("serverGetNFT failed", error);
+    }
     return { ok: false, error: "Could not load NFT." };
   }
 }

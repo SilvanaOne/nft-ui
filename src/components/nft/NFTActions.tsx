@@ -35,6 +35,7 @@ export type NftActionsTabProps = {
   collectionInfo: CollectionInfo | undefined;
   selectedAction?: Exclude<TokenAction, "mint">;
   onSelectAction?: (tab: Exclude<TokenAction, "mint">) => void;
+  onActionApplied?: () => Promise<void>;
 };
 
 export function NftActionsTab({
@@ -44,6 +45,7 @@ export function NftActionsTab({
   collectionInfo,
   selectedAction,
   onSelectAction,
+  onActionApplied,
 }: NftActionsTabProps) {
   const [internalTab, setInternalTab] =
     useState<Exclude<TokenAction, "mint">>("buy");
@@ -55,9 +57,7 @@ export function NftActionsTab({
   };
 
   const { address } = useContext(AddressContext);
-  const [tokenBalance, setTokenBalance] = useState<number | undefined>(
-    undefined
-  );
+  const tokenBalance = address ? (nftInfo?.owner === address ? 1 : 0) : undefined;
   const [minaBalance, setMinaBalance] = useState<number | undefined>(undefined);
   const balanceReqIdRef = useRef(0);
   const isMountedRef = useRef(true);
@@ -73,12 +73,9 @@ export function NftActionsTab({
   const fetchBalance = useCallback(async () => {
     const reqId = ++balanceReqIdRef.current;
     if (!address) {
-      setTokenBalance(undefined);
       setMinaBalance(undefined);
       return;
     }
-
-    setTokenBalance(nftInfo?.owner === address ? 1 : 0);
 
     const minaBalanceRes = await balance(address);
     if (!isMountedRef.current || balanceReqIdRef.current !== reqId) return;
@@ -87,11 +84,21 @@ export function NftActionsTab({
     } else {
       setMinaBalance(undefined);
     }
-  }, [address, nftInfo?.owner]);
+  }, [address]);
 
   useEffect(() => {
     void fetchBalance();
   }, [fetchBalance]);
+
+  const handlePostActionRefresh = useCallback(
+    async (applied?: boolean) => {
+      if (applied && onActionApplied) {
+        await onActionApplied();
+      }
+      await fetchBalance();
+    },
+    [onActionApplied, fetchBalance]
+  );
 
   return (
     <div className="rounded-xl border border-jacarta-100 bg-white dark:border-jacarta-600 dark:bg-jacarta-800">
@@ -135,7 +142,7 @@ export function NftActionsTab({
           nftInfo={nftInfo}
           collectionInfo={collectionInfo}
           tab={activeTab}
-          onBalanceUpdate={fetchBalance}
+          onBalanceUpdate={handlePostActionRefresh}
         />
       </div>
     </div>

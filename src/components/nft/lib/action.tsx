@@ -13,6 +13,10 @@ import {
 } from "@/components/launch/lib/mina-tx";
 import type { TimeLineItem, TimelineGroup } from "@/components/timeline/TimeLine";
 import type { TransactionStoreApi } from "@/context/tx-provider";
+import {
+  LOST_OUTCOME_WARNING,
+  extractBackendErrorMessage,
+} from "@/lib/api-errors";
 import { explorerAccountUrl, getChainId } from "@/lib/chain";
 import { log } from "@/lib/log";
 import type { TokenAction, TokenActionData } from "@/lib/token";
@@ -29,9 +33,11 @@ export interface TokenActionRunOutcome {
     | "retry_signed"
     | "unknown_outcome";
   canRetryFresh: boolean;
+  signedByUser?: boolean;
   senderAddress?: string;
   waitingJobId?: string;
   waitingGroupId?: string;
+  waitingTxHash?: string;
   updatedPriceRaw?: string;
   retrySignedPayload?: SignedActionPayload;
 }
@@ -44,7 +50,9 @@ export async function waitActionJob(params: {
   jobId: string;
   groupId: string;
   senderAddress?: string;
-  onBalanceUpdate: () => Promise<void>;
+  knownTxHash?: string;
+  onTxHash?: (hash: string) => void;
+  onBalanceUpdate: (applied?: boolean) => Promise<void>;
 }): Promise<ProveWaitOutcome> {
   const {
     store,
@@ -54,12 +62,16 @@ export async function waitActionJob(params: {
     jobId,
     groupId,
     senderAddress,
+    knownTxHash,
+    onTxHash,
     onBalanceUpdate,
   } = params;
 
+  let latestTxHash = knownTxHash;
   const updateTimelineItem: UpdateTimelineItemFunction = ({
     groupId: gId,
     update,
+    replaceWaitingLines,
   }) => {
     store.getState().updateTimelineItem({
       collectionAddress,
@@ -67,6 +79,7 @@ export async function waitActionJob(params: {
       tab,
       groupId: gId,
       update,
+      replaceWaitingLines,
     });
   };
 
@@ -76,10 +89,15 @@ export async function waitActionJob(params: {
     updateTimelineItem,
     type: tab,
     senderAddress,
+    knownTxHash,
+    onTxHash: (hash) => {
+      latestTxHash = hash;
+      onTxHash?.(hash);
+    },
   });
 
   try {
-    await onBalanceUpdate();
+    await onBalanceUpdate(outcome.status === "applied");
   } catch {
     // Non-fatal UI refresh failure
   }
@@ -106,7 +124,13 @@ export async function waitActionJob(params: {
         status: "success",
       },
     });
-    celebrateSuccessIfAllowed();
+    // H6: Only trigger confetti if the user is still viewing this NFT page
+    if (
+      typeof window !== "undefined" &&
+      window.location.pathname === `/nft/${collectionAddress}/${nftAddress}`
+    ) {
+      celebrateSuccessIfAllowed();
+    }
   } else if (outcome.status === "failed") {
     updateTimelineItem({
       groupId: "mint",
@@ -134,12 +158,16 @@ export async function waitActionJob(params: {
         content: renderUnknownOutcomeNotice({
           message: outcome.error,
           senderAddress,
+          txHash: outcome.txHash ?? latestTxHash,
         }),
         status: "warning",
       },
     });
   }
 
+  if (outcome.status === "unknown_outcome" && !outcome.txHash && latestTxHash) {
+    return { ...outcome, txHash: latestTxHash };
+  }
   return outcome;
 }
 
@@ -149,15 +177,21 @@ export async function tokenAction(params: {
   collectionInfo: CollectionInfo | undefined;
   tokenData: TokenActionData;
   tab: TokenAction;
-  onBalanceUpdate: () => Promise<void>;
+  onBalanceUpdate: (applied?: boolean) => Promise<void>;
 }): Promise<TokenActionRunOutcome> {
   const { store, nftInfo, tokenData, tab, onBalanceUpdate } = params;
   const { nftAddress, collectionAddress, txs } = tokenData;
   const chainId = getChainId();
+  let signedByUser = false;
+  let resolvedSenderAddress: string | undefined;
+  let submittedJobId: string | undefined;
+  let submittedGroupId: string | undefined;
+  let latestTxHash: string | undefined;
 
   const updateTimelineItem: UpdateTimelineItemFunction = ({
     groupId,
     update,
+    replaceWaitingLines,
   }) => {
     store.getState().updateTimelineItem({
       collectionAddress,
@@ -165,6 +199,7 @@ export async function tokenAction(params: {
       tab,
       groupId,
       update,
+      replaceWaitingLines,
     });
   };
 
@@ -233,6 +268,20 @@ export async function tokenAction(params: {
     }
 
     const senderAddress = walletInfo.address;
+    resolvedSenderAddress = senderAddress;
+
+    // C2: Also enforce owner-buy guard after wallet connection/account switch
+    if (tab === "buy" && senderAddress === nftInfo.owner) {
+      updateTimelineItem({
+        groupId: "mint",
+        update: {
+          lineId: "build",
+          content: "You already own this NFT.",
+          status: "error",
+        },
+      });
+      return { status: "failed", canRetryFresh: true, senderAddress };
+    }
 
     const mina = getAuroProvider();
     if (!mina?.sendTransaction) {
@@ -261,6 +310,7 @@ export async function tokenAction(params: {
     }
 
     const groupId = `tx-NFT-${tab}-0`;
+    submittedGroupId = groupId;
     const actionLabel = item.txType.split(":")[1] || tab;
     const itemWithMemo = {
       ...item,
@@ -292,7 +342,7 @@ export async function tokenAction(params: {
       successTitle: `NFT ${actionLabel} completed`,
       errorTitle: `Failed to ${actionLabel} NFT`,
       lines: [messages.txPrepared, addressLine],
-      requiredForSuccess: ["txIncluded"],
+      requiredForSuccess: ["minted"],
     });
 
     const buildResult = await buildNftTransaction({
@@ -301,7 +351,26 @@ export async function tokenAction(params: {
       updateTimelineItem,
       groupId,
       data: itemWithMemo,
+      onSigned: () => {
+        signedByUser = true;
+        store.getState().patchRecovery({
+          collectionAddress,
+          tokenAddress: nftAddress,
+          tab,
+          patch: { hasSigned: true, senderAddress },
+        });
+      },
     });
+
+    if (buildResult.success || buildResult.signedByUser) {
+      signedByUser = true;
+      store.getState().patchRecovery({
+        collectionAddress,
+        tokenAddress: nftAddress,
+        tab,
+        patch: { hasSigned: true, senderAddress },
+      });
+    }
 
     if (!buildResult.success) {
       // Preserve specific backend error message (never overwrite build.tsx's lineId: "error")
@@ -309,7 +378,12 @@ export async function tokenAction(params: {
         groupId: "mint",
         update: {
           lineId: "build",
-          content: buildResult.error,
+          content: buildResult.signedByUser
+            ? renderUnknownOutcomeNotice({
+                message: buildResult.error,
+                senderAddress,
+              })
+            : buildResult.error,
           status:
             buildResult.recoveryAction === "reconfirm_price" ||
             buildResult.recoveryAction === "retry_same_signed_tx" ||
@@ -319,7 +393,7 @@ export async function tokenAction(params: {
         },
       });
       try {
-        await onBalanceUpdate();
+        await onBalanceUpdate(false);
       } catch {
         // Non-fatal
       }
@@ -331,6 +405,7 @@ export async function tokenAction(params: {
         return {
           status: "reconfirm_price",
           canRetryFresh: true,
+          signedByUser: false,
           senderAddress,
           updatedPriceRaw: buildResult.updatedPriceRaw,
         };
@@ -339,6 +414,7 @@ export async function tokenAction(params: {
         return {
           status: "retry_signed",
           canRetryFresh: false,
+          signedByUser: true,
           senderAddress,
           retrySignedPayload: buildResult.retrySignedPayload,
         };
@@ -347,16 +423,19 @@ export async function tokenAction(params: {
         return {
           status: "unknown_outcome",
           canRetryFresh: false,
+          signedByUser: true,
           senderAddress,
         };
       }
       return {
         status: "failed",
         canRetryFresh: !buildResult.signedByUser,
+        signedByUser: buildResult.signedByUser,
         senderAddress,
       };
     }
 
+    submittedJobId = buildResult.jobId;
     updateTimelineItem({
       groupId: "mint",
       update: {
@@ -387,40 +466,125 @@ export async function tokenAction(params: {
       jobId: buildResult.jobId,
       groupId,
       senderAddress,
+      onTxHash: (hash) => {
+        latestTxHash = hash;
+      },
       onBalanceUpdate,
     });
 
     if (waitOutcome.status === "applied") {
-      return { status: "applied", canRetryFresh: false, senderAddress };
+      return {
+        status: "applied",
+        canRetryFresh: false,
+        signedByUser: true,
+        senderAddress,
+      };
     }
     if (waitOutcome.status === "still_waiting") {
       return {
         status: "still_waiting",
         canRetryFresh: false,
+        signedByUser: true,
         senderAddress,
         waitingJobId: waitOutcome.jobId,
         waitingGroupId: groupId,
+        waitingTxHash: latestTxHash,
       };
     }
     if (waitOutcome.status === "failed") {
-      return { status: "failed", canRetryFresh: true, senderAddress };
+      return {
+        status: "failed",
+        canRetryFresh: true,
+        signedByUser: true,
+        senderAddress,
+      };
     }
-    return { status: "unknown_outcome", canRetryFresh: false, senderAddress };
+    return {
+      status: "unknown_outcome",
+      canRetryFresh: false,
+      signedByUser: true,
+      senderAddress,
+      ...(waitOutcome.jobId
+        ? {
+            waitingJobId: waitOutcome.jobId,
+            waitingGroupId: groupId,
+            waitingTxHash: waitOutcome.txHash ?? latestTxHash,
+          }
+        : {}),
+    };
   } catch (error: unknown) {
-    const errorMsg =
-      error instanceof Error ? error.message : "Unexpected error.";
+    const errorMsg = extractBackendErrorMessage(error, "Unexpected error.");
     log.error("nft_action_exception", { code: tab, message: errorMsg });
-    addLog({
-      groupId: "error",
-      status: "error",
-      title: `Error during ${tab}`,
-      lines: [{ lineId: "catch", content: errorMsg, status: "error" }],
+    if (signedByUser) {
+      updateTimelineItem({
+        groupId: "mint",
+        update: {
+          lineId: "minted",
+          content: renderUnknownOutcomeNotice({
+            message: LOST_OUTCOME_WARNING,
+            senderAddress: resolvedSenderAddress,
+            txHash: latestTxHash,
+          }),
+          status: "warning",
+        },
+        replaceWaitingLines: true,
+      });
+      if (submittedGroupId) {
+        updateTimelineItem({
+          groupId: submittedGroupId,
+          update: {
+            lineId: "txProved",
+            content: renderUnknownOutcomeNotice({
+              message: LOST_OUTCOME_WARNING,
+              senderAddress: resolvedSenderAddress,
+              txHash: latestTxHash,
+            }),
+            status: "warning",
+          },
+          replaceWaitingLines: true,
+        });
+      }
+      try {
+        await onBalanceUpdate(false);
+      } catch {
+        // Non-fatal
+      }
+      return {
+        status: "unknown_outcome",
+        canRetryFresh: false,
+        signedByUser: true,
+        senderAddress: resolvedSenderAddress,
+        ...(submittedJobId && submittedGroupId
+          ? {
+              waitingJobId: submittedJobId,
+              waitingGroupId: submittedGroupId,
+              waitingTxHash: latestTxHash,
+            }
+          : {}),
+      };
+    }
+    updateTimelineItem({
+      groupId: "mint",
+      update: { lineId: "build", content: errorMsg, status: "error" },
+      replaceWaitingLines: true,
     });
+    if (submittedGroupId) {
+      updateTimelineItem({
+        groupId: submittedGroupId,
+        update: { lineId: "error", content: errorMsg, status: "error" },
+        replaceWaitingLines: true,
+      });
+    }
     try {
-      await onBalanceUpdate();
+      await onBalanceUpdate(false);
     } catch {
       // Non-fatal
     }
-    return { status: "failed", canRetryFresh: false };
+    return {
+      status: "failed",
+      canRetryFresh: true,
+      signedByUser: false,
+      senderAddress: resolvedSenderAddress,
+    };
   }
 }

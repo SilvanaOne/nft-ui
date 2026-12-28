@@ -1,6 +1,7 @@
 import type { Metadata } from "next";
 import TokenFooter from "@/components/footer/TokenFooter";
 import LaunchToken from "@/components/launch/Create";
+import { LaunchTokenProvider } from "@/context/launch";
 
 export const maxDuration = 60;
 
@@ -14,7 +15,9 @@ export default function CreatePage() {
   return (
     <>
       <main id="main-content">
-        <LaunchToken />
+        <LaunchTokenProvider>
+          <LaunchToken />
+        </LaunchTokenProvider>
       </main>
       <TokenFooter />
     </>

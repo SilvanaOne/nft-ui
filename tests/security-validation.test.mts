@@ -1,9 +1,18 @@
 import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { describe, it } from "node:test";
-import { cmsStoreNFT } from "../src/lib/cms.ts";
+import {
+  CMS_READ_SIGNATURE_TTL_MS,
+  buildCmsReadMessage,
+  cmsStoreNFT,
+  isCmsReadSignatureValidFor,
+  serializeCmsReadSignature,
+  validateCmsReadSignatureEnvelope,
+} from "../src/lib/cms.ts";
 import { CollectionPermissions, NftPermissions } from "../src/lib/token.ts";
 import {
+  MAX_FIELD_STRING_BYTES,
+  MAX_SYMBOL_BYTES,
   detectImageMimeFromHeader,
   extractIpLimitKeys,
   isAllowedPinataIpfsUrl,
@@ -16,6 +25,8 @@ import {
   sanitizeClientLogEntry,
   toSafeHttpsUrl,
   truncateUtf8Bytes,
+  utf8ByteLength,
+  validateFieldByteLength,
 } from "../src/lib/validation.ts";
 
 const BASE58 = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
@@ -255,5 +266,313 @@ describe("validation helpers", () => {
       assert.equal(Object.getPrototypeOf(res.nft.nftData), Object.prototype);
       assert.equal(res.nft.nftData.canChangeName, true);
     }
+  });
+
+  it("enforces the 30 UTF-8 byte contract field limit for Latin, Cyrillic, and emoji names and traits (A2)", () => {
+    // Latin (1 byte per character)
+    assert.equal(utf8ByteLength("A".repeat(30)), 30);
+    const latin30 = validateFieldByteLength(
+      "A".repeat(30),
+      "name",
+      MAX_FIELD_STRING_BYTES
+    );
+    assert.equal(latin30.valid, true);
+
+    const latin31 = validateFieldByteLength(
+      "A".repeat(31),
+      "name",
+      MAX_FIELD_STRING_BYTES
+    );
+    assert.equal(latin31.valid, false);
+    if (!latin31.valid) {
+      assert.equal(
+        latin31.error,
+        "The name is too long: 31 of 30 bytes. Letters outside the Latin alphabet need 2 to 4 bytes."
+      );
+    }
+
+    const latin40 = validateFieldByteLength(
+      "A collection name with forty characters!",
+      "collection name",
+      MAX_FIELD_STRING_BYTES
+    );
+    assert.equal(latin40.valid, false);
+    if (!latin40.valid) {
+      assert.match(latin40.error, /collection name is too long: 40 of 30 bytes/);
+    }
+
+    // Cyrillic (2 bytes per character): 15 chars = 30 bytes passes, 16 chars = 32 bytes fails
+    const cyrillic30 = "ПриветМирТестАБ";
+    assert.equal(utf8ByteLength(cyrillic30), 30);
+    assert.equal(
+      validateFieldByteLength(cyrillic30, "name", MAX_FIELD_STRING_BYTES).valid,
+      true
+    );
+
+    const cyrillic32 = "ПриветМирТестАБВ";
+    assert.equal(utf8ByteLength(cyrillic32), 32);
+    const cyrillicFail = validateFieldByteLength(
+      cyrillic32,
+      "trait key",
+      MAX_FIELD_STRING_BYTES
+    );
+    assert.equal(cyrillicFail.valid, false);
+    if (!cyrillicFail.valid) {
+      assert.match(cyrillicFail.error, /trait key is too long: 32 of 30 bytes/);
+    }
+
+    // Emoji (4 bytes per character): 7 rockets + 2 ASCII = 30 bytes passes, 8 rockets = 32 bytes fails
+    const emoji30 = `${"🚀".repeat(7)}AB`;
+    assert.equal(utf8ByteLength(emoji30), 30);
+    assert.equal(
+      validateFieldByteLength(emoji30, "name", MAX_FIELD_STRING_BYTES).valid,
+      true
+    );
+
+    const emoji32 = "🚀".repeat(8);
+    assert.equal(utf8ByteLength(emoji32), 32);
+    const emojiFail = validateFieldByteLength(
+      emoji32,
+      "trait value",
+      MAX_FIELD_STRING_BYTES
+    );
+    assert.equal(emojiFail.valid, false);
+    if (!emojiFail.valid) {
+      assert.match(emojiFail.error, /trait value is too long: 32 of 30 bytes/);
+    }
+
+    // Symbol max 6 UTF-8 bytes
+    assert.equal(
+      validateFieldByteLength("MINANF", "symbol", MAX_SYMBOL_BYTES).valid,
+      true
+    );
+    assert.equal(
+      validateFieldByteLength("МИНА", "symbol", MAX_SYMBOL_BYTES).valid,
+      false
+    );
+
+    // cmsStoreNFT refuses >30-byte Cyrillic name or trait value
+    const validPinata =
+      "https://gateway.pinata.cloud/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const badDraftName = cmsStoreNFT({
+      data: {
+        symbol: "NFT",
+        mintType: "nft",
+        collectionAddress: VALID_ADDR_A,
+        name: cyrillic32,
+        imageURL: validPinata,
+        adminAddress: VALID_ADDR_B,
+        traits: [],
+      },
+    });
+    assert.equal(badDraftName.success, false);
+    if (!badDraftName.success) {
+      assert.match(badDraftName.error, /32 of 30 bytes/);
+    }
+
+    const badDraftTrait = cmsStoreNFT({
+      data: {
+        symbol: "NFT",
+        mintType: "nft",
+        collectionAddress: VALID_ADDR_A,
+        name: "Valid Name",
+        imageURL: validPinata,
+        adminAddress: VALID_ADDR_B,
+        traits: [{ key: "Color", value: emoji32, isPrivate: false }],
+      },
+    });
+    assert.equal(badDraftTrait.success, false);
+    if (!badDraftTrait.success) {
+      assert.match(badDraftTrait.error, /32 of 30 bytes/);
+    }
+
+    // Reject raw leading/trailing control characters, lone UTF-16 surrogates, and outer spaces when strictRaw
+    assert.equal(
+      validateFieldByteLength("\nValidName\t", "name", MAX_FIELD_STRING_BYTES)
+        .valid,
+      false
+    );
+    assert.equal(
+      validateFieldByteLength(
+        `Valid\uD800Name`,
+        "name",
+        MAX_FIELD_STRING_BYTES
+      ).valid,
+      false
+    );
+    assert.equal(
+      validateFieldByteLength(
+        `  ${"A".repeat(30)}  `,
+        "name",
+        MAX_FIELD_STRING_BYTES,
+        { rejectOuterWhitespace: true }
+      ).valid,
+      false
+    );
+    assert.equal(truncateUtf8Bytes(`hello\uD800world`, 32).isWellFormed(), true);
+
+    // cmsStoreNFT trims outer spaces on name, symbol, and traits before wallet signing
+    const trimmedDraft = cmsStoreNFT({
+      data: {
+        symbol: "  NFT  ",
+        mintType: "nft",
+        collectionAddress: VALID_ADDR_A,
+        name: "  Trimmed NFT  ",
+        imageURL: validPinata,
+        adminAddress: VALID_ADDR_B,
+        traits: [{ key: "  Tier  ", value: "  Rare  ", isPrivate: false }],
+      },
+    });
+    assert.equal(trimmedDraft.success, true);
+    if (trimmedDraft.success) {
+      assert.equal(trimmedDraft.nft.name, "Trimmed NFT");
+      assert.equal(trimmedDraft.nft.symbol, "NFT");
+      assert.equal(trimmedDraft.nft.traits?.[0]?.key, "Tier");
+      assert.equal(trimmedDraft.nft.traits?.[0]?.value, "Rare");
+    }
+  });
+
+  it("builds, serializes, caches, and validates signed draft-read envelopes (A6)", () => {
+    const now = 1_767_000_000_000;
+    const expiry = now + CMS_READ_SIGNATURE_TTL_MS;
+    const message = buildCmsReadMessage({
+      collectionAddress: VALID_ADDR_A,
+      expiry,
+    });
+    assert.deepEqual(JSON.parse(message), {
+      collectionAddress: VALID_ADDR_A,
+      expiry,
+    });
+
+    const signature = serializeCmsReadSignature({
+      message,
+      expiry,
+      publicKey: VALID_ADDR_B,
+      field: "12345",
+      scalar: "67890",
+    });
+    const parsedEnv = JSON.parse(signature) as Record<string, unknown>;
+    assert.equal(parsedEnv.data, message);
+    assert.equal(parsedEnv.field, "12345");
+    assert.equal(parsedEnv.scalar, "67890");
+    assert.equal(parsedEnv.expiry, expiry);
+    assert.equal(parsedEnv.publicKey, VALID_ADDR_B);
+
+    // Server envelope validation accepts valid signed envelope
+    assert.deepEqual(
+      validateCmsReadSignatureEnvelope({
+        signature,
+        collectionAddress: VALID_ADDR_A,
+        now,
+      }),
+      { valid: true }
+    );
+
+    // Rejects wrong collection, missing signature, expired signature, and >24h expiry
+    assert.equal(
+      validateCmsReadSignatureEnvelope({
+        signature,
+        collectionAddress: VALID_ADDR_B,
+        now,
+      }).valid,
+      false
+    );
+    assert.equal(
+      validateCmsReadSignatureEnvelope({
+        signature: "",
+        collectionAddress: VALID_ADDR_A,
+        now,
+      }).valid,
+      false
+    );
+    const expiredCheck = validateCmsReadSignatureEnvelope({
+      signature,
+      collectionAddress: VALID_ADDR_A,
+      now: expiry + 1,
+    });
+    assert.equal(expiredCheck.valid, false);
+    if (!expiredCheck.valid) {
+      assert.equal(expiredCheck.expired, true);
+    }
+    const tooLongExpiry = now + 25 * 60 * 60 * 1000;
+    const tooLongSig = serializeCmsReadSignature({
+      message: buildCmsReadMessage({
+        collectionAddress: VALID_ADDR_A,
+        expiry: tooLongExpiry,
+      }),
+      expiry: tooLongExpiry,
+      publicKey: VALID_ADDR_B,
+      field: "12345",
+      scalar: "67890",
+    });
+    assert.equal(
+      validateCmsReadSignatureEnvelope({
+        signature: tooLongSig,
+        collectionAddress: VALID_ADDR_A,
+        now,
+      }).valid,
+      false
+    );
+
+    // Rejects missing or empty field/scalar in both serializer and server envelope validator (H2)
+    assert.throws(() =>
+      serializeCmsReadSignature({
+        message,
+        expiry,
+        publicKey: VALID_ADDR_B,
+        field: "",
+        scalar: "67890",
+      })
+    );
+    assert.equal(
+      validateCmsReadSignatureEnvelope({
+        signature: JSON.stringify({
+          data: message,
+          expiry,
+          publicKey: VALID_ADDR_B,
+        }),
+        collectionAddress: VALID_ADDR_A,
+        now,
+      }).valid,
+      false
+    );
+    assert.equal(
+      validateCmsReadSignatureEnvelope({
+        signature: JSON.stringify({
+          data: message,
+          field: "   ",
+          scalar: "67890",
+          expiry,
+          publicKey: VALID_ADDR_B,
+        }),
+        collectionAddress: VALID_ADDR_A,
+        now,
+      }).valid,
+      false
+    );
+
+    // Memory cache reuse helper enforces account, collection, and expiry buffer
+    const cached = {
+      account: VALID_ADDR_B,
+      collectionAddress: VALID_ADDR_A,
+      expiry,
+      signature,
+    };
+    assert.equal(
+      isCmsReadSignatureValidFor(cached, VALID_ADDR_B, VALID_ADDR_A, now),
+      true
+    );
+    assert.equal(
+      isCmsReadSignatureValidFor(cached, VALID_ADDR_A, VALID_ADDR_A, now),
+      false
+    );
+    assert.equal(
+      isCmsReadSignatureValidFor(cached, VALID_ADDR_B, VALID_ADDR_B, now),
+      false
+    );
+    assert.equal(
+      isCmsReadSignatureValidFor(cached, VALID_ADDR_B, VALID_ADDR_A, expiry - 10_000),
+      false
+    );
   });
 });

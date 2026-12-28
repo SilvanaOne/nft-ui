@@ -26,6 +26,7 @@ import {
 } from "@/context/tx-provider";
 import { proveTransaction } from "@/lib/api";
 import { LOST_OUTCOME_WARNING } from "@/lib/api-errors";
+import { explorerAccountUrl } from "@/lib/chain";
 import type {
   TokenAction,
   TokenActionData,
@@ -160,7 +161,7 @@ export type NftActionProps = {
   nftInfo: NftInfo | undefined;
   collectionInfo: CollectionInfo | undefined;
   tab: TokenAction;
-  onBalanceUpdate: () => Promise<void>;
+  onBalanceUpdate: (applied?: boolean) => Promise<void>;
 };
 
 export function NftActionComponent({
@@ -183,8 +184,23 @@ export function NftActionComponent({
 
   const inFlightRef = useRef(false);
   const [isBusy, setIsBusy] = useState(false);
+  const [confirmDismissUnresolved, setConfirmDismissUnresolved] =
+    useState(false);
 
-  const tabState = transactionStates[collectionAddress]?.[tokenAddress]?.[tab];
+  const nftTabsBucket = transactionStates[collectionAddress]?.[tokenAddress];
+  const tabState = nftTabsBucket?.[tab];
+  const otherActiveTab = nftTabsBucket
+    ? Object.entries(nftTabsBucket).find(([otherTab, otherState]) => {
+        if (otherTab === tab || !otherState?.isProcessing) return false;
+        const r = otherState.recovery;
+        if (r.isCompleted || r.canRetryFresh) return false;
+        return (
+          r.isInFlight ||
+          r.retrySignedPayload !== null ||
+          r.waitingJob !== null
+        );
+      })?.[0]
+    : undefined;
   const isProcessing = tabState?.isProcessing ?? false;
   const timelineItems = tabState?.timelineItems ?? [];
   const formData: TokenActionFormData = tabState?.formData ?? {
@@ -229,7 +245,14 @@ export function NftActionComponent({
     isSecondButton: boolean,
     overrideBuyPrice?: number
   ) {
-    if (!nftInfo || !store || inFlightRef.current || recovery.isInFlight) {
+    if (
+      !nftInfo ||
+      !store ||
+      inFlightRef.current ||
+      recovery.isInFlight ||
+      otherActiveTab ||
+      (tab === "buy" && Boolean(address && address === nftInfo.owner))
+    ) {
       return;
     }
     const sender = address || nftInfo.owner;
@@ -246,6 +269,7 @@ export function NftActionComponent({
 
     inFlightRef.current = true;
     setIsBusy(true);
+    setConfirmDismissUnresolved(false);
 
     setTokenData({
       tokenAddress,
@@ -259,6 +283,7 @@ export function NftActionComponent({
       isErrorNow: false,
       recovery: {
         canRetryFresh: false,
+        hasSigned: false,
         isCompleted: false,
         isInFlight: true,
         updatedPriceRaw: null,
@@ -281,6 +306,7 @@ export function NftActionComponent({
 
       updateRecovery({
         canRetryFresh: outcome.canRetryFresh,
+        hasSigned: Boolean(outcome.signedByUser),
         isCompleted: outcome.status === "applied",
         isInFlight: false,
         senderAddress: outcome.senderAddress ?? address ?? null,
@@ -293,12 +319,16 @@ export function NftActionComponent({
             ? outcome.retrySignedPayload
             : null,
         waitingJob:
-          outcome.status === "still_waiting" &&
+          (outcome.status === "still_waiting" ||
+            outcome.status === "unknown_outcome") &&
           outcome.waitingJobId &&
           outcome.waitingGroupId
             ? {
                 jobId: outcome.waitingJobId,
                 groupId: outcome.waitingGroupId,
+                ...(outcome.waitingTxHash
+                  ? { txHash: outcome.waitingTxHash }
+                  : {}),
               }
             : null,
       });
@@ -312,13 +342,32 @@ export function NftActionComponent({
   // D1: Retry at most once with the exact same signed transaction payload (same nonce, never building a new tx)
   const handleRetrySameSignedTx = async () => {
     const payload = recovery.retrySignedPayload;
-    if (!store || !payload || inFlightRef.current || isBusy || recovery.isInFlight) {
+    if (
+      !store ||
+      !payload ||
+      recovery.hasRetriedSigned ||
+      inFlightRef.current ||
+      isBusy ||
+      recovery.isInFlight
+    ) {
       return;
     }
     inFlightRef.current = true;
     setIsBusy(true);
+    setConfirmDismissUnresolved(false);
     updateRecovery({ isInFlight: true });
     const { tx, signedData, groupId } = payload;
+    store.getState().updateTimelineItem({
+      collectionAddress,
+      tokenAddress,
+      tab,
+      groupId: "mint",
+      update: {
+        lineId: "build",
+        content: `Resubmitting ${tab} transaction...`,
+        status: "waiting",
+      },
+    });
     store.getState().updateTimelineItem({
       collectionAddress,
       tokenAddress,
@@ -330,6 +379,8 @@ export function NftActionComponent({
         status: "waiting",
       },
     });
+    let submittedJobId: string | undefined;
+    let latestTxHash: string | undefined;
     try {
       let proveReply: Awaited<ReturnType<typeof proveTransaction>> | null = null;
       let transportFailed = false;
@@ -350,6 +401,17 @@ export function NftActionComponent({
             : null;
         // Site-own rate limit did not forward anything upstream -> safe to keep the exact same payload retryable
         if (errorReply?.rateLimitedLocally) {
+          store.getState().updateTimelineItem({
+            collectionAddress,
+            tokenAddress,
+            tab,
+            groupId: "mint",
+            update: {
+              lineId: "build",
+              content: errorReply.error,
+              status: "warning",
+            },
+          });
           store.getState().updateTimelineItem({
             collectionAddress,
             tokenAddress,
@@ -377,6 +439,25 @@ export function NftActionComponent({
           errorReply.recoveryAction === "retry_same_signed_tx" ||
           errorReply.recoveryAction === "warn_unknown_outcome";
 
+        const noticeNode = renderUnknownOutcomeNotice({
+          message: isUnknownOutcome
+            ? LOST_OUTCOME_WARNING
+            : errorReply.error,
+          senderAddress: recovery.senderAddress ?? undefined,
+        });
+        const lineStatus = isUnknownOutcome ? "warning" : "error";
+
+        store.getState().updateTimelineItem({
+          collectionAddress,
+          tokenAddress,
+          tab,
+          groupId: "mint",
+          update: {
+            lineId: "build",
+            content: noticeNode,
+            status: lineStatus,
+          },
+        });
         store.getState().updateTimelineItem({
           collectionAddress,
           tokenAddress,
@@ -384,49 +465,41 @@ export function NftActionComponent({
           groupId,
           update: {
             lineId: "txProved",
-            content: isUnknownOutcome
-              ? renderUnknownOutcomeNotice({
-                  message: LOST_OUTCOME_WARNING,
-                  senderAddress: recovery.senderAddress ?? undefined,
-                })
-              : errorReply.error,
-            status: isUnknownOutcome ? "warning" : "error",
+            content: noticeNode,
+            status: lineStatus,
           },
         });
         return;
       }
 
+      submittedJobId = proveReply.jobId;
       updateRecovery({
         hasRetriedSigned: true,
         retrySignedPayload: null,
       });
-
-      const waitOutcome = await waitActionJob({
-        store,
+      store.getState().updateTimelineItem({
         collectionAddress,
-        nftAddress: tokenAddress,
+        tokenAddress,
         tab,
-        jobId: proveReply.jobId,
-        groupId,
-        senderAddress: recovery.senderAddress ?? undefined,
-        onBalanceUpdate,
-      });
-      if (waitOutcome.status === "applied") {
-        updateRecovery({ isCompleted: true, canRetryFresh: false });
-      } else if (waitOutcome.status === "still_waiting") {
-        updateRecovery({
-          waitingJob: { jobId: waitOutcome.jobId, groupId },
-          canRetryFresh: false,
-        });
-      } else if (waitOutcome.status === "failed") {
-        updateRecovery({ canRetryFresh: true });
-      } else {
-        updateRecovery({ canRetryFresh: false });
-      }
-    } catch {
-      updateRecovery({
-        retrySignedPayload: null,
-        canRetryFresh: false,
+        groupId: "mint",
+        update: {
+          lineId: "build",
+          content: (
+            <>
+              Submitted {tab} transaction for{" "}
+              <a
+                href={`${explorerAccountUrl()}${encodeURIComponent(tokenAddress)}`}
+                className="text-accent hover:underline dark:text-accent-light"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                NFT
+              </a>
+              .
+            </>
+          ),
+          status: "success",
+        },
       });
       store.getState().updateTimelineItem({
         collectionAddress,
@@ -435,12 +508,97 @@ export function NftActionComponent({
         groupId,
         update: {
           lineId: "txProved",
-          content: renderUnknownOutcomeNotice({
-            message: LOST_OUTCOME_WARNING,
-            senderAddress: recovery.senderAddress ?? undefined,
-          }),
+          content:
+            "Proving transaction (this usually takes a few minutes)...",
+          status: "waiting",
+        },
+      });
+
+      const waitOutcome = await waitActionJob({
+        store,
+        collectionAddress,
+        nftAddress: tokenAddress,
+        tab,
+        jobId: submittedJobId,
+        groupId,
+        senderAddress: recovery.senderAddress ?? undefined,
+        onTxHash: (hash) => {
+          latestTxHash = hash;
+        },
+        onBalanceUpdate,
+      });
+      if (waitOutcome.status === "applied") {
+        updateRecovery({
+          isCompleted: true,
+          canRetryFresh: false,
+          waitingJob: null,
+        });
+      } else if (waitOutcome.status === "still_waiting") {
+        updateRecovery({
+          waitingJob: {
+            jobId: waitOutcome.jobId,
+            groupId,
+            ...(latestTxHash ? { txHash: latestTxHash } : {}),
+          },
+          canRetryFresh: false,
+        });
+      } else if (waitOutcome.status === "failed") {
+        updateRecovery({ canRetryFresh: true, waitingJob: null });
+      } else {
+        const hash = waitOutcome.txHash ?? latestTxHash;
+        updateRecovery({
+          waitingJob: waitOutcome.jobId
+            ? {
+                jobId: waitOutcome.jobId,
+                groupId,
+                ...(hash ? { txHash: hash } : {}),
+              }
+            : null,
+          canRetryFresh: false,
+        });
+      }
+    } catch {
+      updateRecovery({
+        retrySignedPayload: null,
+        canRetryFresh: false,
+        ...(submittedJobId
+          ? {
+              waitingJob: {
+                jobId: submittedJobId,
+                groupId,
+                ...(latestTxHash ? { txHash: latestTxHash } : {}),
+              },
+            }
+          : {}),
+      });
+      const noticeNode = renderUnknownOutcomeNotice({
+        message: LOST_OUTCOME_WARNING,
+        senderAddress: recovery.senderAddress ?? undefined,
+        txHash: latestTxHash,
+      });
+      store.getState().updateTimelineItem({
+        collectionAddress,
+        tokenAddress,
+        tab,
+        groupId: "mint",
+        update: {
+          lineId: "minted",
+          content: noticeNode,
           status: "warning",
         },
+        replaceWaitingLines: true,
+      });
+      store.getState().updateTimelineItem({
+        collectionAddress,
+        tokenAddress,
+        tab,
+        groupId,
+        update: {
+          lineId: "txProved",
+          content: noticeNode,
+          status: "warning",
+        },
+        replaceWaitingLines: true,
       });
     } finally {
       updateRecovery({ isInFlight: false });
@@ -456,7 +614,31 @@ export function NftActionComponent({
     }
     inFlightRef.current = true;
     setIsBusy(true);
+    setConfirmDismissUnresolved(false);
     updateRecovery({ isInFlight: true });
+    store.getState().updateTimelineItem({
+      collectionAddress,
+      tokenAddress,
+      tab,
+      groupId: waiting.groupId,
+      update: {
+        lineId: "txProved",
+        content: "Re-checking transaction proof and on-chain status...",
+        status: "waiting",
+      },
+    });
+    store.getState().updateTimelineItem({
+      collectionAddress,
+      tokenAddress,
+      tab,
+      groupId: "mint",
+      update: {
+        lineId: "minted",
+        content: "Re-checking transaction status...",
+        status: "waiting",
+      },
+    });
+    let latestTxHash = waiting.txHash;
     try {
       const outcome = await waitActionJob({
         store,
@@ -466,11 +648,32 @@ export function NftActionComponent({
         jobId: waiting.jobId,
         groupId: waiting.groupId,
         senderAddress: recovery.senderAddress ?? undefined,
+        knownTxHash: waiting.txHash,
+        onTxHash: (hash) => {
+          latestTxHash = hash;
+        },
         onBalanceUpdate,
       });
       if (outcome.status === "still_waiting") {
         updateRecovery({
-          waitingJob: { jobId: outcome.jobId, groupId: waiting.groupId },
+          waitingJob: {
+            jobId: outcome.jobId,
+            groupId: waiting.groupId,
+            ...(latestTxHash ? { txHash: latestTxHash } : {}),
+          },
+          canRetryFresh: false,
+        });
+      } else if (outcome.status === "unknown_outcome") {
+        const hash = outcome.txHash ?? latestTxHash;
+        updateRecovery({
+          waitingJob: outcome.jobId
+            ? {
+                jobId: outcome.jobId,
+                groupId: waiting.groupId,
+                ...(hash ? { txHash: hash } : {}),
+              }
+            : null,
+          isCompleted: false,
           canRetryFresh: false,
         });
       } else {
@@ -481,6 +684,24 @@ export function NftActionComponent({
         });
       }
     } catch {
+      const noticeNode = renderUnknownOutcomeNotice({
+        message:
+          "Could not reach the server to re-check proof status. Use Check again shortly.",
+        senderAddress: recovery.senderAddress ?? undefined,
+        txHash: latestTxHash,
+      });
+      store.getState().updateTimelineItem({
+        collectionAddress,
+        tokenAddress,
+        tab,
+        groupId: "mint",
+        update: {
+          lineId: "minted",
+          content: noticeNode,
+          status: "warning",
+        },
+        replaceWaitingLines: true,
+      });
       store.getState().updateTimelineItem({
         collectionAddress,
         tokenAddress,
@@ -488,13 +709,10 @@ export function NftActionComponent({
         groupId: waiting.groupId,
         update: {
           lineId: "txProved",
-          content: renderUnknownOutcomeNotice({
-            message:
-              "Could not reach the server to re-check proof status. Use Check again shortly.",
-            senderAddress: recovery.senderAddress ?? undefined,
-          }),
+          content: noticeNode,
           status: "warning",
         },
+        replaceWaitingLines: true,
       });
     } finally {
       updateRecovery({ isInFlight: false });
@@ -503,9 +721,13 @@ export function NftActionComponent({
     }
   };
 
+  const isOwnNft = Boolean(address && nftInfo && address === nftInfo.owner);
+
   const isDisabled =
     !nftInfo ||
-    (tab === "buy" && (nftInfo.price === undefined || nftInfo.price <= 0)) ||
+    Boolean(otherActiveTab) ||
+    (tab === "buy" &&
+      (nftInfo.price === undefined || nftInfo.price <= 0 || isOwnNft)) ||
     (tab === "transfer" &&
       (!address ||
         (address !== nftInfo.owner &&
@@ -515,15 +737,27 @@ export function NftActionComponent({
 
   const disabledHint = !nftInfo
     ? "Loading NFT details..."
-    : tab === "buy" && (!nftInfo.price || nftInfo.price <= 0)
-      ? "This NFT is not currently listed for sale."
-      : !address
-        ? "Connect Auro Wallet to perform this action."
-        : isDisabled
-          ? "Only the current NFT owner (or approved address for transfers) can perform this action."
-          : undefined;
+    : otherActiveTab
+      ? `Another action (${otherActiveTab}) for this NFT is still in progress or needs a status check before starting a new transaction.`
+      : tab === "buy" && (!nftInfo.price || nftInfo.price <= 0)
+        ? "This NFT is not currently listed for sale."
+        : tab === "buy" && isOwnNft
+          ? "You already own this NFT."
+          : !address
+            ? "Connect Auro Wallet to perform this action."
+            : isDisabled
+              ? "Only the current NFT owner (or approved address for transfers) can perform this action."
+              : undefined;
 
   const busy = isBusy || recovery.isInFlight;
+  const canDismissUnresolved =
+    isProcessing &&
+    !busy &&
+    !recovery.isCompleted &&
+    !recovery.canRetryFresh &&
+    !recovery.retrySignedPayload &&
+    !recovery.updatedPriceRaw &&
+    (recovery.hasSigned || recovery.waitingJob !== null);
 
   return (
     <div className="rounded-xl border border-jacarta-100 p-4 dark:border-jacarta-600 sm:p-6">
@@ -538,7 +772,10 @@ export function NftActionComponent({
 
           <div className="mt-4 flex flex-wrap items-center gap-3">
             {recovery.updatedPriceRaw && (
-              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100">
+              <div
+                role="alert"
+                className="flex flex-wrap items-center gap-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100"
+              >
                 <span>
                   The offer price changed to{" "}
                   <strong className="tabular-nums">
@@ -590,6 +827,16 @@ export function NftActionComponent({
               </Button>
             )}
 
+            {canDismissUnresolved && !confirmDismissUnresolved && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setConfirmDismissUnresolved(true)}
+              >
+                Dismiss after checking Minascan
+              </Button>
+            )}
+
             {recovery.canRetryFresh && !recovery.updatedPriceRaw && !busy && (
               <Button
                 variant="secondary"
@@ -603,6 +850,38 @@ export function NftActionComponent({
               </Button>
             )}
           </div>
+
+          {confirmDismissUnresolved && canDismissUnresolved && (
+            <div
+              role="alert"
+              className="mt-4 space-y-3 rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100"
+            >
+              <p className="font-medium">
+                Only dismiss this screen after you have checked your account on
+                Minascan and confirmed the previous transaction did not go
+                through, otherwise starting a new transaction could pay twice.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => setConfirmDismissUnresolved(false)}
+                >
+                  Keep checking this transaction
+                </Button>
+                <Button
+                  variant="destructive"
+                  size="sm"
+                  onClick={() => {
+                    setConfirmDismissUnresolved(false);
+                    resetTab({ collectionAddress, tokenAddress, tab });
+                  }}
+                >
+                  I checked Minascan — start over
+                </Button>
+              </div>
+            </div>
+          )}
         </div>
       ) : (
         <TokenActionForm

@@ -1,5 +1,8 @@
+"use client";
+
 import Image from "next/image";
 import Link from "next/link";
+import { usePathname } from "next/navigation";
 import { getChain, getSiteName } from "@/lib/chain";
 import Socials from "./Socials";
 
@@ -14,23 +17,42 @@ const gitCommit =
     : undefined;
 
 export default function TokenFooter() {
+  const pathname = usePathname();
+  const isCreateRoute =
+    pathname === "/create" || Boolean(pathname?.startsWith("/create/"));
+
   return (
     <footer className="page-footer border-t border-jacarta-100 bg-white dark:border-jacarta-700 dark:bg-jacarta-900">
       <div className="container">
         <div className="grid grid-cols-1 gap-x-8 gap-y-8 pb-6 pt-12 md:grid-cols-12">
           <div className="md:col-span-6">
-            <Link href="/" className="mb-5 inline-flex items-center gap-3">
-              <Image
-                width={32}
-                height={32}
-                src="/img/minanft.png"
-                alt="MinaNFT logo"
-                className="h-8 w-8"
-              />
-              <span className="font-display text-lg font-bold text-jacarta-700 dark:text-white">
-                {getSiteName()}
-              </span>
-            </Link>
+            {isCreateRoute ? (
+              <a href="/" className="mb-5 inline-flex items-center gap-3">
+                <Image
+                  width={32}
+                  height={32}
+                  src="/img/minanft.png"
+                  alt="MinaNFT logo"
+                  className="h-8 w-8"
+                />
+                <span className="font-display text-lg font-bold text-jacarta-700 dark:text-white">
+                  {getSiteName()}
+                </span>
+              </a>
+            ) : (
+              <Link href="/" className="mb-5 inline-flex items-center gap-3">
+                <Image
+                  width={32}
+                  height={32}
+                  src="/img/minanft.png"
+                  alt="MinaNFT logo"
+                  className="h-8 w-8"
+                />
+                <span className="font-display text-lg font-bold text-jacarta-700 dark:text-white">
+                  {getSiteName()}
+                </span>
+              </Link>
+            )}
 
             <div className="flex items-center gap-5">
               <Socials />
@@ -91,20 +113,38 @@ export default function TokenFooter() {
               </a>
             </li>
             <li>
-              <Link
-                href="/terms"
-                className="hover:text-accent dark:hover:text-accent-light"
-              >
-                Terms of Service
-              </Link>
+              {isCreateRoute ? (
+                <a
+                  href="/terms"
+                  className="hover:text-accent dark:hover:text-accent-light"
+                >
+                  Terms of Service
+                </a>
+              ) : (
+                <Link
+                  href="/terms"
+                  className="hover:text-accent dark:hover:text-accent-light"
+                >
+                  Terms of Service
+                </Link>
+              )}
             </li>
             <li>
-              <Link
-                href="/privacy"
-                className="hover:text-accent dark:hover:text-accent-light"
-              >
-                Privacy Policy
-              </Link>
+              {isCreateRoute ? (
+                <a
+                  href="/privacy"
+                  className="hover:text-accent dark:hover:text-accent-light"
+                >
+                  Privacy Policy
+                </a>
+              ) : (
+                <Link
+                  href="/privacy"
+                  className="hover:text-accent dark:hover:text-accent-light"
+                >
+                  Privacy Policy
+                </Link>
+              )}
             </li>
           </ul>
         </div>

@@ -280,6 +280,7 @@ export function TokenActionForm({
           <Button
             variant="destructive"
             size="lg"
+            disabled={disableButton}
             onClick={() => onSubmit(data, true)}
           >
             {secondButtonText ?? "Cancel"}

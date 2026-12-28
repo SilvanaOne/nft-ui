@@ -45,11 +45,26 @@ export function extractUpdatedOfferPrice(
   return { raw, value };
 }
 
+const RAW_NETWORK_ERROR_RE =
+  /^(?:(?:type|abort|timeout)?error:\s*)?(?:fetch failed|failed to fetch|load failed|networkerror when attempting to fetch resource\.?|network request failed|the network connection was lost\.?|socket hang up|the operation (?:timed out|was aborted due to timeout)\.?|signal timed out\.?)$/i;
+
+const LOW_LEVEL_TRANSPORT_CODE_RE =
+  /\b(?:ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|EPIPE|UND_ERR_[A-Z_]+)\b/;
+
+export const SERVER_UNREACHABLE_MESSAGE =
+  "The server could not be reached. Please try again.";
+
 function cleanErrorString(raw: string): string | null {
   const trimmed = raw.trim();
   if (!trimmed) return null;
   if (/^<!doctype\s+html|^<html[\s>]/i.test(trimmed)) {
     return "The server returned an unexpected error response. Please try again shortly.";
+  }
+  if (
+    RAW_NETWORK_ERROR_RE.test(trimmed) ||
+    LOW_LEVEL_TRANSPORT_CODE_RE.test(trimmed)
+  ) {
+    return SERVER_UNREACHABLE_MESSAGE;
   }
   return trimmed;
 }
@@ -99,7 +114,8 @@ export function classifyApiFailure(params: {
     alreadyRetriedSamePayload = false,
   } = params;
   const message =
-    params.message?.trim() || "The server did not complete the request.";
+    (params.message ? cleanErrorString(params.message) : null) ||
+    "The server did not complete the request.";
 
   // Site-own rate limit rejected before any call left the site -> safe to repeat
   if (rateLimitedLocally) {
@@ -194,6 +210,46 @@ export function canStartNewTransaction(params: {
   return params.status === "failed";
 }
 
+export interface ProverJobItemInput {
+  success?: boolean;
+  status?: string;
+  tx?: string;
+  hash?: string;
+  error?: string;
+}
+
+export type ProverJobItemDecision =
+  | { kind: "broadcast_rejected"; reason: string; hash?: string }
+  | { kind: "already_broadcast"; hash: string }
+  | { kind: "needs_client_send"; tx: string }
+  | { kind: "missing_payload" };
+
+export function inspectProverJobItem(
+  item: ProverJobItemInput,
+  jobError?: unknown
+): ProverJobItemDecision {
+  const trimmedHash = item.hash?.trim() || undefined;
+  if (item.success === false || item.status?.toLowerCase() === "rejected") {
+    const rawReason = item.error?.trim() ? item.error : jobError;
+    const reason = extractBackendErrorMessage(
+      rawReason,
+      "The network refused the transaction."
+    );
+    return {
+      kind: "broadcast_rejected",
+      reason,
+      ...(trimmedHash ? { hash: trimmedHash } : {}),
+    };
+  }
+  if (trimmedHash) {
+    return { kind: "already_broadcast", hash: trimmedHash };
+  }
+  if (item.tx) {
+    return { kind: "needs_client_send", tx: item.tx };
+  }
+  return { kind: "missing_payload" };
+}
+
 export function formatAuroError(error: unknown): string {
   const code =
     error && typeof error === "object" && "code" in error
@@ -215,8 +271,9 @@ export function formatAuroError(error: unknown): string {
   if (code === 20003 || code === 21001) {
     return "Auro could not read this transaction. If your version is older than 2.5.2 (extension) or 2.3.2 (mobile), update it.";
   }
-  if (rawMessage.trim().length > 0) {
-    return rawMessage.trim();
+  const cleaned = cleanErrorString(rawMessage);
+  if (cleaned) {
+    return cleaned;
   }
   return "Auro Wallet could not sign the transaction.";
 }

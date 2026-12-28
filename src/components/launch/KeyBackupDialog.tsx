@@ -67,11 +67,15 @@ export function KeyBackupDialog({
   const [downloaded, setDownloaded] = useState(false);
   const [showSkipOption, setShowSkipOption] = useState(false);
   const [skipAcknowledged, setSkipAcknowledged] = useState(false);
+  const [confirmCancelAfterDownload, setConfirmCancelAfterDownload] =
+    useState(false);
   const sessionRef = useRef(0);
+  const resolvedRef = useRef(false);
 
   useEffect(() => {
     const _sessionKey = open ? (request?.keysFileName ?? "open") : "closed";
     sessionRef.current += 1;
+    resolvedRef.current = false;
     if (_sessionKey) {
       setPassword("");
       setConfirmPassword("");
@@ -81,18 +85,19 @@ export function KeyBackupDialog({
       setDownloaded(false);
       setShowSkipOption(false);
       setSkipAcknowledged(false);
+      setConfirmCancelAfterDownload(false);
     }
   }, [open, request?.keysFileName]);
 
   useEffect(() => {
-    if (!open || downloaded) return;
+    if (!open) return;
     const handleBeforeUnload = (event: BeforeUnloadEvent) => {
       event.preventDefault();
       event.returnValue = "";
     };
     window.addEventListener("beforeunload", handleBeforeUnload);
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
-  }, [open, downloaded]);
+  }, [open]);
 
   const handleEncryptAndDownload = async () => {
     if (!request) return;
@@ -146,12 +151,32 @@ export function KeyBackupDialog({
     triggerTextDownload(request.keysFileName, encryptedJson);
   };
 
+  const resolveOnce = (outcome: KeyBackupOutcome) => {
+    if (resolvedRef.current) return;
+    resolvedRef.current = true;
+    setPassword("");
+    setConfirmPassword("");
+    setEncryptedJson(undefined);
+    setConfirmCancelAfterDownload(false);
+    onResolve(outcome);
+  };
+
   const handleCancel = () => {
-    onResolve({ proceed: false, downloaded: false });
+    resolveOnce({ proceed: false, downloaded: false });
+  };
+
+  const requestCancel = () => {
+    if (isEncrypting) return;
+    if (downloaded) {
+      setConfirmCancelAfterDownload(true);
+      return;
+    }
+    handleCancel();
   };
 
   const handleContinueAfterDownload = () => {
-    onResolve({
+    if (isEncrypting) return;
+    resolveOnce({
       proceed: true,
       downloaded: true,
       encryptedKeysJson: encryptedJson,
@@ -160,8 +185,8 @@ export function KeyBackupDialog({
   };
 
   const handleContinueWithoutSaving = () => {
-    if (!skipAcknowledged) return;
-    onResolve({
+    if (!skipAcknowledged || isEncrypting) return;
+    resolveOnce({
       proceed: true,
       downloaded: false,
     });
@@ -171,10 +196,24 @@ export function KeyBackupDialog({
     <Dialog
       open={open}
       onOpenChange={(nextOpen) => {
-        if (!nextOpen) handleCancel();
+        if (!nextOpen) requestCancel();
       }}
     >
-      <DialogContent className="max-w-lg">
+      <DialogContent
+        className="max-w-lg"
+        onPointerDownOutside={(e) => e.preventDefault()}
+        onInteractOutside={(e) => e.preventDefault()}
+        onEscapeKeyDown={(e) => {
+          if (isEncrypting) {
+            e.preventDefault();
+            return;
+          }
+          if (downloaded) {
+            e.preventDefault();
+            setConfirmCancelAfterDownload(true);
+          }
+        }}
+      >
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <KeyRound
@@ -184,11 +223,12 @@ export function KeyBackupDialog({
             Save your encrypted private-key JSON file
           </DialogTitle>
           <DialogDescription>
-            Download and safely keep this encrypted JSON file containing the
-            private keys for your new {request?.mintType ?? "contract"}, along
-            with the password you choose below. You will need these keys to
-            update the contract after a future Mina hard fork, and nobody can
-            recover them if lost.
+            Download this encrypted JSON file and keep it in a safe place,
+            together with the password you choose below. It contains the private
+            keys for your new {request?.mintType ?? "contract"}. MinaNFT does
+            not store these keys. You will need them to update the contract
+            after a future Mina hard fork. If you lose the file or the password,
+            nobody can recover them.
           </DialogDescription>
         </DialogHeader>
 
@@ -270,8 +310,9 @@ export function KeyBackupDialog({
             <div className="border-t border-jacarta-100 pt-3 dark:border-jacarta-600">
               <button
                 type="button"
+                disabled={isEncrypting}
                 onClick={() => setShowSkipOption((prev) => !prev)}
-                className="rounded text-xs font-medium text-jacarta-500 underline hover:text-jacarta-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:text-jacarta-300 dark:hover:text-white"
+                className="rounded text-xs font-medium text-jacarta-500 underline hover:text-jacarta-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-50 dark:text-jacarta-300 dark:hover:text-white"
               >
                 {showSkipOption
                   ? "Hide skip option"
@@ -289,19 +330,20 @@ export function KeyBackupDialog({
                       <input
                         id={skipCheckboxId}
                         type="checkbox"
+                        disabled={isEncrypting}
                         checked={skipAcknowledged}
                         onChange={(e) => setSkipAcknowledged(e.target.checked)}
                         className="mr-2 rounded border-jacarta-300 text-accent focus:ring-accent dark:border-jacarta-500 dark:bg-jacarta-700 dark:focus:ring-offset-jacarta-800"
                       />
-                      I understand that without this key JSON file I cannot
-                      update this contract after a future Mina hard fork, and
-                      nobody can recover it.
+                      I understand that MinaNFT does not store these keys.
+                      Without this file, I cannot update this contract after a
+                      future Mina hard fork, and nobody can recover the keys.
                     </label>
                   </div>
                   <Button
                     variant="destructive"
                     size="sm"
-                    disabled={!skipAcknowledged}
+                    disabled={!skipAcknowledged || isEncrypting}
                     onClick={handleContinueWithoutSaving}
                   >
                     Continue without saving keys
@@ -312,11 +354,40 @@ export function KeyBackupDialog({
           )}
         </form>
 
+        {confirmCancelAfterDownload && (
+          <div
+            role="alert"
+            className="space-y-3 rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950 dark:border-amber-700 dark:bg-amber-950/40 dark:text-amber-100"
+          >
+            <p className="font-medium">
+              You already downloaded the key file for this contract. If you
+              cancel now, the next attempt will generate new keys and the
+              downloaded file will not match any deployed contract.
+            </p>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={() => setConfirmCancelAfterDownload(false)}
+              >
+                Keep launching
+              </Button>
+              <Button
+                variant="destructive"
+                size="sm"
+                onClick={handleCancel}
+              >
+                Discard key file and cancel
+              </Button>
+            </div>
+          </div>
+        )}
+
         <DialogFooter className="gap-2 pt-2">
           <Button
             variant="secondary"
             disabled={isEncrypting}
-            onClick={handleCancel}
+            onClick={requestCancel}
           >
             Cancel before signing
           </Button>

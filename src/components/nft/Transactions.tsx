@@ -42,6 +42,22 @@ function timeAgo(unixTime: number): string {
   return "just now";
 }
 
+function statusBadgeClass(status: string | undefined): string {
+  switch (status?.trim().toLowerCase()) {
+    case "applied":
+    case "confirmed":
+      return "text-green-700 dark:text-green-400";
+    case "pending":
+    case "started":
+      return "text-amber-700 dark:text-amber-300";
+    case "failed":
+    case "rejected":
+      return "text-red-700 dark:text-red-300";
+    default:
+      return "text-jacarta-500 dark:text-jacarta-300";
+  }
+}
+
 export function Transactions({ transactions }: TransactionsProps) {
   const [filterAction, setFilterAction] = useState<string | undefined>(
     undefined
@@ -135,11 +151,7 @@ export function Transactions({ transactions }: TransactionsProps) {
                   </td>
                   <td className="whitespace-nowrap px-4 py-3.5">
                     <span
-                      className={`text-xs font-semibold ${
-                        elm.status?.toLowerCase() === "failed"
-                          ? "text-red-700 dark:text-red-300"
-                          : "text-green-700 dark:text-green-400"
-                      }`}
+                      className={`text-xs font-semibold ${statusBadgeClass(elm.status)}`}
                     >
                       {elm.status}
                     </span>

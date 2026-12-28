@@ -19,6 +19,7 @@ import {
 import {
   type ApiRecoveryAction,
   LOST_OUTCOME_WARNING,
+  extractBackendErrorMessage,
   formatAuroError,
 } from "@/lib/api-errors";
 import { getChainId } from "@/lib/chain";
@@ -74,6 +75,8 @@ export async function mintNFT(params: {
   updateTimelineItem: UpdateTimelineItemFunction;
   requestKeyBackup: (request: KeyBackupRequest) => Promise<KeyBackupOutcome>;
   onBackupReady?: (artifacts: LaunchBackupArtifacts) => void;
+  onSigned?: () => void;
+  isCancelled?: () => boolean;
 }): Promise<MintNftResult> {
   const {
     data,
@@ -84,6 +87,8 @@ export async function mintNFT(params: {
     updateTimelineItem,
     requestKeyBackup,
     onBackupReady,
+    onSigned,
+    isCancelled,
   } = params;
   const { symbol, description, traits, mintType } = data;
   let signedPayload: SignedProvePayload | undefined;
@@ -105,7 +110,7 @@ export async function mintNFT(params: {
     let reply: MintTransaction | undefined;
 
     if (mintType === "collection") {
-      const collectionName = data.name;
+      const collectionName = data.name.trim();
       const collectionLaunchParams: LaunchNftCollectionStandardAdminParams = {
         txType: "nft:launch",
         collectionName,
@@ -133,8 +138,8 @@ export async function mintNFT(params: {
             banner,
             description,
             traits: traits.map((trait) => ({
-              key: trait.key,
-              value: trait.value,
+              key: trait.key.trim(),
+              value: trait.value.trim(),
               isPrivate: trait.isPrivate,
               type: "string",
             })),
@@ -175,13 +180,14 @@ export async function mintNFT(params: {
         return { success: false, error: errorMsg, signedByUser: false };
       }
 
+      const trimmedNftName = data.name.trim();
       const mintParams: NftMintTransactionParams = {
         txType: "nft:mint",
-        memo: truncateUtf8Bytes(`mint NFT ${data.name}`, 32),
+        memo: truncateUtf8Bytes(`mint NFT ${trimmedNftName}`, 32),
         sender,
         collectionAddress: data.collectionAddress,
         nftMintParams: {
-          name: data.name,
+          name: trimmedNftName,
           data: {
             ...(data.nftPermissions ?? {}),
             owner: sender,
@@ -190,13 +196,13 @@ export async function mintNFT(params: {
               : undefined,
           },
           metadata: {
-            name: data.name,
+            name: trimmedNftName,
             image,
             banner,
             description,
             traits: traits.map((trait) => ({
-              key: trait.key,
-              value: trait.value,
+              key: trait.key.trim(),
+              value: trait.value.trim(),
               isPrivate: trait.isPrivate,
               type: "string",
             })),
@@ -223,6 +229,15 @@ export async function mintNFT(params: {
         };
       }
       reply = mintReply.tx;
+    }
+
+    if (isCancelled?.()) {
+      return {
+        success: false,
+        error: "Launch cancelled.",
+        signedByUser: false,
+        cancelled: true,
+      };
     }
 
     updateTimelineItem({
@@ -373,6 +388,18 @@ export async function mintNFT(params: {
       };
     }
 
+    signedPayload = {
+      tx: payloads,
+      signedData,
+      collectionAddress: reply.collectionAddress,
+      nftAddress: reply.nftAddress,
+      privateMetadata: reply.privateMetadata,
+      metadataFileName: reply.metadataFileName,
+      encryptedKeysJson: backupOutcome.encryptedKeysJson,
+      keysFileName: backupOutcome.keysFileName,
+    };
+    onSigned?.();
+
     updateTimelineItem({
       groupId,
       update: {
@@ -386,17 +413,6 @@ export async function mintNFT(params: {
       groupId,
       update: messages.txProved,
     });
-
-    signedPayload = {
-      tx: payloads,
-      signedData,
-      collectionAddress: reply.collectionAddress,
-      nftAddress: reply.nftAddress,
-      privateMetadata: reply.privateMetadata,
-      metadataFileName: reply.metadataFileName,
-      encryptedKeysJson: backupOutcome.encryptedKeysJson,
-      keysFileName: backupOutcome.keysFileName,
-    };
 
     let proveReply: Awaited<ReturnType<typeof proveTransaction>>;
     try {
@@ -438,12 +454,10 @@ export async function mintNFT(params: {
         groupId,
         update: {
           lineId: "txProved",
-          content: isUnknownOutcome
-            ? renderUnknownOutcomeNotice({
-                message: proveReply.error,
-                senderAddress: sender,
-              })
-            : proveReply.error,
+          content: renderUnknownOutcomeNotice({
+            message: proveReply.error,
+            senderAddress: sender,
+          }),
           status: isRetryableSameTx || isUnknownOutcome ? "warning" : "error",
         },
       });
@@ -492,8 +506,10 @@ export async function mintNFT(params: {
         retrySignedPayload: signedPayload,
       };
     }
-    const errorMsg =
-      error instanceof Error ? error.message : "Unexpected error during launch.";
+    const errorMsg = extractBackendErrorMessage(
+      error,
+      "Unexpected error during launch."
+    );
     log.error("mint_nft_unexpected_error", { message: errorMsg });
     updateTimelineItem({
       groupId,

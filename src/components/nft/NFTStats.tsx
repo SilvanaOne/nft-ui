@@ -22,6 +22,7 @@ interface NftStatsProps {
   onActiveTabChange: (tab: "actions" | "state" | "transactions") => void;
   selectedAction: Exclude<TokenAction, "mint">;
   onSelectAction: (action: Exclude<TokenAction, "mint">) => void;
+  onActionApplied?: () => Promise<void>;
 }
 
 export function NftStats({
@@ -36,6 +37,7 @@ export function NftStats({
   onActiveTabChange,
   selectedAction,
   onSelectAction,
+  onActionApplied,
 }: NftStatsProps) {
   return (
     <div id="nft-stats-section" className="mt-12">
@@ -74,6 +76,7 @@ export function NftStats({
             collectionInfo={collectionInfo}
             selectedAction={selectedAction}
             onSelectAction={onSelectAction}
+            onActionApplied={onActionApplied}
           />
         </TabsContent>
 

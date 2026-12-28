@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect, useState } from "react";
 import { NftImage } from "@/components/ui/nft-image";
 import { isValidMinaAddress } from "@/lib/validation";
@@ -13,6 +12,7 @@ export interface TokenPreviewProps {
   imageFile?: File;
   name: string;
   symbol: string;
+  isCompleted?: boolean;
 }
 
 export function TokenPreview({
@@ -23,6 +23,7 @@ export function TokenPreview({
   imageFile,
   name,
   symbol,
+  isCompleted = false,
 }: TokenPreviewProps) {
   const [filePreviewUrl, setFilePreviewUrl] = useState<string | undefined>(
     undefined
@@ -43,8 +44,9 @@ export function TokenPreview({
 
   const previewSrc = image || filePreviewUrl || "/img/minanft.png";
 
-  const href =
-    mintType === "collection" && isValidMinaAddress(collectionAddress)
+  const href = !isCompleted
+    ? null
+    : mintType === "collection" && isValidMinaAddress(collectionAddress)
       ? `/collection/${collectionAddress}`
       : mintType === "nft" &&
           isValidMinaAddress(collectionAddress) &&
@@ -72,9 +74,9 @@ export function TokenPreview({
         <div className="block rounded-2.5xl border border-jacarta-100 bg-white p-4 dark:border-jacarta-600 dark:bg-jacarta-800">
           <figure>
             {href ? (
-              <Link href={href} className="block">
+              <a href={href} className="block">
                 {media}
-              </Link>
+              </a>
             ) : (
               media
             )}
@@ -82,12 +84,12 @@ export function TokenPreview({
 
           <div className="mt-4 flex items-baseline justify-between gap-2 text-sm">
             {href ? (
-              <Link
+              <a
                 href={href}
                 className="min-w-0 truncate font-display text-base text-jacarta-700 hover:text-accent dark:text-white dark:hover:text-accent-light"
               >
                 {name}
-              </Link>
+              </a>
             ) : (
               <span className="min-w-0 truncate font-display text-base text-jacarta-700 dark:text-white">
                 {name}
@@ -99,12 +101,12 @@ export function TokenPreview({
           </div>
           {href && (
             <div className="mt-3">
-              <Link
+              <a
                 href={href}
                 className="text-sm font-semibold text-accent hover:underline dark:text-accent-light"
               >
                 View {mintType === "collection" ? "collection" : "NFT"} page
-              </Link>
+              </a>
             </div>
           )}
         </div>

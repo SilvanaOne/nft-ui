@@ -148,10 +148,6 @@ export default function Privacy() {
               AI-generated artwork.
             </li>
             <li>
-              <strong>Customer Support (Zendesk)</strong>: Powers the support
-              widget if you choose to contact us for assistance.
-            </li>
-            <li>
               <strong>Optional Web Analytics (Google Analytics)</strong>: When
               enabled in a deployment, collects aggregated usage metrics.
             </li>
@@ -550,9 +546,8 @@ export default function Privacy() {
               error monitoring.
             </li>
             <li>
-              <strong>AI Artwork Generation and Support</strong>: OpenAI when
-              you choose to generate NFT artwork from a prompt, and Zendesk for
-              optional customer support inquiries.
+              <strong>AI Artwork Generation</strong>: OpenAI when you choose to
+              generate NFT artwork from a prompt.
             </li>
           </ul>
           <p className="mt-4">

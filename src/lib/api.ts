@@ -40,11 +40,16 @@ import {
   extractBackendErrorMessage,
 } from "./api-errors";
 import { getChain } from "./chain";
+import { validateCmsReadSignatureEnvelope } from "./cms";
 import { checkRateLimit } from "./server/rate-limit";
 import {
   MAX_COLLECTIONS_PER_TX_QUERY,
+  MAX_FIELD_STRING_BYTES,
+  MAX_SYMBOL_BYTES,
   isAllowedPinataIpfsUrl,
   isValidMinaAddress,
+  utf8ByteLength,
+  validateFieldByteLength,
 } from "./validation";
 
 const SEND_TRANSACTION = true;
@@ -68,32 +73,78 @@ function serializedByteLength(value: unknown): number | null {
   }
 }
 
-function validateTraitsList(traits: unknown): string | null {
-  if (traits === undefined) return null;
-  if (!Array.isArray(traits)) return "Traits must be an array.";
-  if (traits.length > MAX_TRAITS_COUNT) {
-    return `At most ${MAX_TRAITS_COUNT} traits are allowed.`;
+type TraitsValidationResult<T> =
+  | { valid: true; traits?: T[] }
+  | { valid: false; error: string };
+
+function validateTraitsList<T extends Record<string, unknown>>(
+  traits: unknown,
+  options: { strictRaw?: boolean } = {}
+): TraitsValidationResult<T> {
+  if (traits === undefined) return { valid: true };
+  if (!Array.isArray(traits)) {
+    return { valid: false, error: "Traits must be an array." };
   }
+  if (traits.length > MAX_TRAITS_COUNT) {
+    return {
+      valid: false,
+      error: `At most ${MAX_TRAITS_COUNT} traits are allowed.`,
+    };
+  }
+  const normalized: T[] = [];
   for (const trait of traits) {
-    if (!isPlainObject(trait)) return "Invalid trait entry.";
-    if (
-      typeof trait.key !== "string" ||
-      trait.key.length === 0 ||
-      trait.key.length > 64
-    ) {
-      return "Trait key must be between 1 and 64 characters.";
+    if (!isPlainObject(trait)) {
+      return { valid: false, error: "Invalid trait entry." };
+    }
+    const keyCheck = validateFieldByteLength(
+      trait.key,
+      "trait key",
+      MAX_FIELD_STRING_BYTES,
+      { rejectOuterWhitespace: options.strictRaw }
+    );
+    if (!keyCheck.valid) {
+      return { valid: false, error: keyCheck.error };
     }
     if (
       typeof trait.value !== "string" &&
       typeof trait.value !== "number"
     ) {
-      return "Trait value must be a string or number.";
+      return {
+        valid: false,
+        error: "Trait value must be a string or number.",
+      };
     }
-    if (typeof trait.value === "string" && trait.value.length > 128) {
-      return "Trait value is too long.";
+    if (typeof trait.value === "string") {
+      const valueCheck = validateFieldByteLength(
+        trait.value,
+        "trait value",
+        MAX_FIELD_STRING_BYTES,
+        { rejectOuterWhitespace: options.strictRaw }
+      );
+      if (!valueCheck.valid) {
+        return { valid: false, error: valueCheck.error };
+      }
+      normalized.push({
+        ...trait,
+        key: keyCheck.trimmed,
+        value: valueCheck.trimmed,
+      } as unknown as T);
+    } else if (
+      !Number.isFinite(trait.value) ||
+      utf8ByteLength(String(trait.value)) > MAX_FIELD_STRING_BYTES
+    ) {
+      return {
+        valid: false,
+        error: `The trait value is too long: max ${MAX_FIELD_STRING_BYTES} bytes.`,
+      };
+    } else {
+      normalized.push({
+        ...trait,
+        key: keyCheck.trimmed,
+      } as unknown as T);
     }
   }
-  return null;
+  return { valid: true, traits: normalized };
 }
 
 let configuredKey: string | undefined;
@@ -289,25 +340,44 @@ export async function buildCollectionLaunchTransaction(
     };
   }
   if (
-    typeof params.collectionName !== "string" ||
-    params.collectionName.trim().length === 0 ||
-    params.collectionName.trim().length > 64
+    params.memo !== undefined &&
+    (typeof params.memo !== "string" ||
+      !params.memo.isWellFormed() ||
+      utf8ByteLength(params.memo) > 32)
   ) {
     return {
       success: false,
-      error: "Collection name must be between 1 and 64 characters.",
+      error: "Transaction memo must be at most 32 bytes.",
       recoveryAction: "final_refusal",
     };
   }
-  if (
-    params.symbol !== undefined &&
-    (typeof params.symbol !== "string" || params.symbol.trim().length > 6)
-  ) {
+  const collectionNameCheck = validateFieldByteLength(
+    params.collectionName,
+    "collection name",
+    MAX_FIELD_STRING_BYTES
+  );
+  if (!collectionNameCheck.valid) {
     return {
       success: false,
-      error: "Collection symbol must be at most 6 characters.",
+      error: collectionNameCheck.error,
       recoveryAction: "final_refusal",
     };
+  }
+  let normalizedSymbol: string | undefined;
+  if (params.symbol !== undefined) {
+    const symbolCheck = validateFieldByteLength(
+      params.symbol,
+      "symbol",
+      MAX_SYMBOL_BYTES
+    );
+    if (!symbolCheck.valid) {
+      return {
+        success: false,
+        error: symbolCheck.error,
+        recoveryAction: "final_refusal",
+      };
+    }
+    normalizedSymbol = symbolCheck.trimmed;
   }
   if (
     params.masterNFT?.data?.owner !== undefined &&
@@ -319,16 +389,35 @@ export async function buildCollectionLaunchTransaction(
       recoveryAction: "final_refusal",
     };
   }
-  const masterMeta = params.masterNFT?.metadata;
-  if (
-    !isPlainObject(masterMeta) ||
-    typeof masterMeta.name !== "string" ||
-    masterMeta.name.trim().length === 0 ||
-    masterMeta.name.trim().length > 64
-  ) {
+  const masterNameCheck = validateFieldByteLength(
+    params.masterNFT?.name,
+    "master NFT name",
+    MAX_FIELD_STRING_BYTES
+  );
+  if (!masterNameCheck.valid) {
     return {
       success: false,
-      error: "Master NFT name must be between 1 and 64 characters.",
+      error: masterNameCheck.error,
+      recoveryAction: "final_refusal",
+    };
+  }
+  const masterMeta = params.masterNFT?.metadata;
+  if (!isPlainObject(masterMeta)) {
+    return {
+      success: false,
+      error: "Master NFT metadata is required.",
+      recoveryAction: "final_refusal",
+    };
+  }
+  const masterMetaNameCheck = validateFieldByteLength(
+    masterMeta.name,
+    "master NFT name",
+    MAX_FIELD_STRING_BYTES
+  );
+  if (!masterMetaNameCheck.valid) {
+    return {
+      success: false,
+      error: masterMetaNameCheck.error,
       recoveryAction: "final_refusal",
     };
   }
@@ -361,14 +450,31 @@ export async function buildCollectionLaunchTransaction(
       recoveryAction: "final_refusal",
     };
   }
-  const traitsError = validateTraitsList(masterMeta.traits);
-  if (traitsError) {
+  const traitsCheck = validateTraitsList(masterMeta.traits);
+  if (!traitsCheck.valid) {
     return {
       success: false,
-      error: traitsError,
+      error: traitsCheck.error,
       recoveryAction: "final_refusal",
     };
   }
+
+  const normalizedMasterMeta = {
+    ...masterMeta,
+    name: masterMetaNameCheck.trimmed,
+    ...(traitsCheck.traits !== undefined ? { traits: traitsCheck.traits } : {}),
+  } as unknown as LaunchNftCollectionStandardAdminParams["masterNFT"]["metadata"];
+
+  const normalizedParams: LaunchNftCollectionStandardAdminParams = {
+    ...params,
+    collectionName: collectionNameCheck.trimmed,
+    ...(normalizedSymbol !== undefined ? { symbol: normalizedSymbol } : {}),
+    masterNFT: {
+      ...params.masterNFT,
+      name: masterNameCheck.trimmed,
+      metadata: normalizedMasterMeta,
+    },
+  };
 
   const cfg = ensureApiConfig();
   if (!cfg.ok) {
@@ -381,7 +487,7 @@ export async function buildCollectionLaunchTransaction(
 
   try {
     const result = await launchNftCollection({
-      body: params,
+      body: normalizedParams,
       throwOnError: false,
     });
     if (!result.data) {
@@ -503,7 +609,8 @@ export async function buildMintTransaction(
   if (
     params.memo !== undefined &&
     (typeof params.memo !== "string" ||
-      new TextEncoder().encode(params.memo).byteLength > 32)
+      !params.memo.isWellFormed() ||
+      utf8ByteLength(params.memo) > 32)
   ) {
     return {
       success: false,
@@ -521,16 +628,35 @@ export async function buildMintTransaction(
       recoveryAction: "final_refusal",
     };
   }
-  const nftMeta = params.nftMintParams?.metadata;
-  if (
-    !isPlainObject(nftMeta) ||
-    typeof nftMeta.name !== "string" ||
-    nftMeta.name.trim().length === 0 ||
-    nftMeta.name.trim().length > 64
-  ) {
+  const nftMintNameCheck = validateFieldByteLength(
+    params.nftMintParams?.name,
+    "NFT name",
+    MAX_FIELD_STRING_BYTES
+  );
+  if (!nftMintNameCheck.valid) {
     return {
       success: false,
-      error: "NFT name must be between 1 and 64 characters.",
+      error: nftMintNameCheck.error,
+      recoveryAction: "final_refusal",
+    };
+  }
+  const nftMeta = params.nftMintParams?.metadata;
+  if (!isPlainObject(nftMeta)) {
+    return {
+      success: false,
+      error: "NFT metadata is required.",
+      recoveryAction: "final_refusal",
+    };
+  }
+  const nftMetaNameCheck = validateFieldByteLength(
+    nftMeta.name,
+    "NFT name",
+    MAX_FIELD_STRING_BYTES
+  );
+  if (!nftMetaNameCheck.valid) {
+    return {
+      success: false,
+      error: nftMetaNameCheck.error,
       recoveryAction: "final_refusal",
     };
   }
@@ -563,14 +689,29 @@ export async function buildMintTransaction(
       recoveryAction: "final_refusal",
     };
   }
-  const traitsError = validateTraitsList(nftMeta.traits);
-  if (traitsError) {
+  const traitsCheck = validateTraitsList(nftMeta.traits);
+  if (!traitsCheck.valid) {
     return {
       success: false,
-      error: traitsError,
+      error: traitsCheck.error,
       recoveryAction: "final_refusal",
     };
   }
+
+  const normalizedNftMeta = {
+    ...nftMeta,
+    name: nftMetaNameCheck.trimmed,
+    ...(traitsCheck.traits !== undefined ? { traits: traitsCheck.traits } : {}),
+  } as unknown as NftMintTransactionParams["nftMintParams"]["metadata"];
+
+  const normalizedParams: NftMintTransactionParams = {
+    ...params,
+    nftMintParams: {
+      ...params.nftMintParams,
+      name: nftMintNameCheck.trimmed,
+      metadata: normalizedNftMeta,
+    },
+  };
 
   const cfg = ensureApiConfig();
   if (!cfg.ok) {
@@ -583,7 +724,7 @@ export async function buildMintTransaction(
 
   try {
     const result = await mintNft({
-      body: params,
+      body: normalizedParams,
       throwOnError: false,
     });
     if (!result.data) {
@@ -719,7 +860,8 @@ export async function buildTransaction(
   if (
     params.memo !== undefined &&
     (typeof params.memo !== "string" ||
-      new TextEncoder().encode(params.memo).byteLength > 32)
+      !params.memo.isWellFormed() ||
+      utf8ByteLength(params.memo) > 32)
   ) {
     return {
       success: false,
@@ -1425,16 +1567,34 @@ export async function storeNft(params: {
       recoveryAction: "final_refusal",
     };
   }
-  if (
-    typeof params.nft.name !== "string" ||
-    params.nft.name.trim().length === 0 ||
-    params.nft.name.trim().length > 64
-  ) {
+  // params.nft is signed by the wallet, so validate raw fields strictly without mutating params.nft
+  const draftNameCheck = validateFieldByteLength(
+    params.nft.name,
+    "name",
+    MAX_FIELD_STRING_BYTES,
+    { rejectOuterWhitespace: true }
+  );
+  if (!draftNameCheck.valid) {
     return {
       success: false,
-      error: "Draft NFT name must be between 1 and 64 characters.",
+      error: draftNameCheck.error,
       recoveryAction: "final_refusal",
     };
+  }
+  if (params.nft.symbol !== undefined) {
+    const draftSymbolCheck = validateFieldByteLength(
+      params.nft.symbol,
+      "symbol",
+      MAX_SYMBOL_BYTES,
+      { rejectOuterWhitespace: true }
+    );
+    if (!draftSymbolCheck.valid) {
+      return {
+        success: false,
+        error: draftSymbolCheck.error,
+        recoveryAction: "final_refusal",
+      };
+    }
   }
   if (
     params.nft.description !== undefined &&
@@ -1458,11 +1618,13 @@ export async function storeNft(params: {
       recoveryAction: "final_refusal",
     };
   }
-  const traitsError = validateTraitsList(params.nft.traits);
-  if (traitsError) {
+  const traitsCheck = validateTraitsList(params.nft.traits, {
+    strictRaw: true,
+  });
+  if (!traitsCheck.valid) {
     return {
       success: false,
-      error: traitsError,
+      error: traitsCheck.error,
       recoveryAction: "final_refusal",
     };
   }
@@ -1502,7 +1664,7 @@ export async function storeNft(params: {
 export async function readNft(params: {
   collectionAddress: string;
   nftName?: string;
-  signature?: string;
+  signature: string;
 }): Promise<
   | {
       success: true;
@@ -1520,24 +1682,40 @@ export async function readNft(params: {
       recoveryAction: "final_refusal",
     };
   }
+  let normalizedNftName: string | undefined;
+  if (params.nftName !== undefined) {
+    const readNameCheck = validateFieldByteLength(
+      params.nftName,
+      "name",
+      MAX_FIELD_STRING_BYTES
+    );
+    if (!readNameCheck.valid) {
+      return {
+        success: false,
+        error: readNameCheck.error,
+        recoveryAction: "final_refusal",
+      };
+    }
+    normalizedNftName = readNameCheck.trimmed;
+  }
   if (
-    params.nftName !== undefined &&
-    (typeof params.nftName !== "string" || params.nftName.length > 64)
+    typeof params.signature !== "string" ||
+    utf8ByteLength(params.signature) > MAX_SIGNATURE_BYTES
   ) {
     return {
       success: false,
-      error: "Invalid NFT name.",
+      error: "A valid wallet signature is required to view saved drafts.",
       recoveryAction: "final_refusal",
     };
   }
-  if (
-    params.signature !== undefined &&
-    (typeof params.signature !== "string" ||
-      new TextEncoder().encode(params.signature).byteLength > MAX_SIGNATURE_BYTES)
-  ) {
+  const sigCheck = validateCmsReadSignatureEnvelope({
+    signature: params.signature,
+    collectionAddress: params.collectionAddress,
+  });
+  if (!sigCheck.valid) {
     return {
       success: false,
-      error: "Invalid signature.",
+      error: sigCheck.error,
       recoveryAction: "final_refusal",
     };
   }
@@ -1555,8 +1733,8 @@ export async function readNft(params: {
     const result = await cmsReadNft({
       body: {
         collectionAddress: params.collectionAddress,
-        ...(params.nftName ? { nftName: params.nftName } : {}),
-        ...(params.signature ? { signature: params.signature } : {}),
+        ...(normalizedNftName ? { nftName: normalizedNftName } : {}),
+        signature: params.signature,
       },
       throwOnError: false,
     });

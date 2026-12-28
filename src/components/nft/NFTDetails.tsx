@@ -5,7 +5,7 @@ import { AlertTriangle, Info, Share2 } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { useContext, useEffect, useState } from "react";
+import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { toast } from "react-toastify";
 import { Button } from "@/components/ui/button";
 import {
@@ -22,6 +22,7 @@ import { useTokenDetails } from "@/context/details";
 import { getNFTInfo, getTransactions } from "@/lib/api";
 import { explorerAccountUrl, explorerTokenUrl, getChainId } from "@/lib/chain";
 import { algoliaGetCollection, algoliaGetNFT } from "@/lib/search";
+import { sleep } from "@/lib/sleep";
 import type { TokenAction } from "@/lib/token";
 import { getWalletInfo } from "@/lib/wallet";
 import { NftStats } from "./NFTStats";
@@ -104,6 +105,21 @@ export default function NftDetails({
     state.collections[collectionAddress]?.info ?? initialCollection;
   const transactions = cachedNft?.transactions;
   const [itemLoading, setItemLoading] = useState(!item);
+  const latestItemRef = useRef<NftInfo | undefined>(item);
+  const activeTargetRef = useRef(`${collectionAddress}:${tokenAddress}`);
+  activeTargetRef.current = `${collectionAddress}:${tokenAddress}`;
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    latestItemRef.current = item;
+  }, [item]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     const requested = searchParams.get("action");
@@ -259,6 +275,87 @@ export default function NftDetails({
     };
   }, [collectionAddress, tokenAddress, item?.tokenId, dispatch]);
 
+  const handleActionApplied = useCallback(async () => {
+    const targetKey = `${collectionAddress}:${tokenAddress}`;
+    const prev =
+      latestItemRef.current &&
+      latestItemRef.current.collectionAddress === collectionAddress &&
+      latestItemRef.current.tokenAddress === tokenAddress
+        ? latestItemRef.current
+        : undefined;
+    const prevOwner = prev?.owner;
+    const normPrice = (p: number | undefined) =>
+      typeof p === "number" && Number.isFinite(p) && p > 0 ? p : 0;
+    const normApproved = (a: string | undefined) => a?.trim() ?? "";
+    const prevPriceNorm = normPrice(prev?.price);
+    const prevApprovedNorm = normApproved(prev?.approved);
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      if (!isMountedRef.current || activeTargetRef.current !== targetKey) {
+        return;
+      }
+      if (attempt > 0) {
+        await sleep(1500);
+        if (!isMountedRef.current || activeTargetRef.current !== targetKey) {
+          return;
+        }
+      }
+      const liveInfo = await getNFTInfo({
+        collectionAddress,
+        nftAddress: tokenAddress,
+      });
+      if (!isMountedRef.current) return;
+      if (liveInfo.success && liveInfo.info?.nft) {
+        const nextNft = liveInfo.info.nft;
+        dispatch({
+          type: "SET_NFT_INFO",
+          payload: {
+            collectionAddress,
+            tokenAddress,
+            info: nextNft,
+          },
+        });
+        if (liveInfo.info.collection) {
+          dispatch({
+            type: "SET_COLLECTION_INFO",
+            payload: {
+              collectionAddress,
+              info: liveInfo.info.collection,
+            },
+          });
+        }
+        const changed =
+          prev !== undefined &&
+          (nextNft.owner !== prevOwner ||
+            normPrice(nextNft.price) !== prevPriceNorm ||
+            normApproved(nextNft.approved) !== prevApprovedNorm);
+        if (changed) {
+          break;
+        }
+      }
+    }
+
+    if (!isMountedRef.current || activeTargetRef.current !== targetKey) return;
+    const txRes = await getTransactions({
+      collectionAddress,
+      nftAddress: tokenAddress,
+    });
+    if (!isMountedRef.current) return;
+    if (txRes.success) {
+      dispatch({
+        type: "SET_NFT_TRANSACTIONS",
+        payload: {
+          collectionAddress,
+          tokenAddress,
+          transactions: txRes.transactions,
+        },
+      });
+      if (activeTargetRef.current === targetKey) {
+        setTxError(undefined);
+      }
+    }
+  }, [collectionAddress, tokenAddress, dispatch]);
+
   const handleCopyLink = async () => {
     try {
       await navigator.clipboard.writeText(window.location.href);
@@ -279,6 +376,8 @@ export default function NftDetails({
       behavior: prefersReducedMotion ? "auto" : "smooth",
     });
   };
+
+  const isOwnNft = Boolean(address && item?.owner && address === item.owner);
 
   const { ownerChanges, creatorWarnings } = buildMutabilityNotes(
     item,
@@ -476,7 +575,9 @@ export default function NftDetails({
               )}
             </dl>
 
-            {typeof item?.price === "number" && item.price > 0 && (
+            {typeof item?.price === "number" &&
+              Number.isFinite(item.price) &&
+              item.price > 0 && (
               <div className="mb-6 max-w-md rounded-xl border border-jacarta-100 bg-white p-6 dark:border-jacarta-600 dark:bg-jacarta-800">
                 <span className="block text-sm text-jacarta-500 dark:text-jacarta-300">
                   Listed price
@@ -484,14 +585,21 @@ export default function NftDetails({
                 <p className="mt-1 text-2xl font-semibold tabular-nums text-emerald-700 dark:text-emerald-300">
                   {formatPrice(item.price)} MINA
                 </p>
-                <Button
-                  variant="primary"
-                  size="lg"
-                  className="mt-5 w-full"
-                  onClick={handleJumpToBuy}
-                >
-                  Buy
-                </Button>
+                {isOwnNft ? (
+                  <p className="mt-3 text-xs font-medium text-jacarta-500 dark:text-jacarta-300">
+                    You currently own this NFT. Use the Sell tab below to change
+                    the price or cancel the sale.
+                  </p>
+                ) : (
+                  <Button
+                    variant="primary"
+                    size="lg"
+                    className="mt-5 w-full"
+                    onClick={handleJumpToBuy}
+                  >
+                    Buy
+                  </Button>
+                )}
               </div>
             )}
 
@@ -538,6 +646,7 @@ export default function NftDetails({
           onActiveTabChange={setActiveTab}
           selectedAction={selectedAction}
           onSelectAction={setSelectedAction}
+          onActionApplied={handleActionApplied}
         />
       </div>
     </section>

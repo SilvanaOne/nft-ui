@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import {
   LOST_OUTCOME_WARNING,
+  SERVER_UNREACHABLE_MESSAGE,
   canStartNewTransaction,
   classifyApiFailure,
   extractBackendErrorMessage,
   extractUpdatedOfferPrice,
   formatAuroError,
+  inspectProverJobItem,
 } from "../src/lib/api-errors.ts";
 
 describe("api error classification and D1 double-pay prevention", () => {
@@ -178,7 +180,7 @@ describe("api error classification and D1 double-pay prevention", () => {
     }
   });
 
-  it("sanitizes HTML gateway responses and extracts nested backend error messages", () => {
+  it("sanitizes HTML gateway responses, raw network errors (B7), and extracts nested backend error messages", () => {
     assert.equal(
       extractBackendErrorMessage("<!DOCTYPE html><html><body>502 Bad Gateway</body></html>"),
       "The server returned an unexpected error response. Please try again shortly."
@@ -186,6 +188,99 @@ describe("api error classification and D1 double-pay prevention", () => {
     assert.equal(
       extractBackendErrorMessage({ error: { message: "Offer already sold" } }),
       "Offer already sold"
+    );
+    assert.equal(
+      extractBackendErrorMessage("fetch failed"),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+    assert.equal(
+      extractBackendErrorMessage(new TypeError("Failed to fetch")),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+    assert.equal(
+      extractBackendErrorMessage("Load failed"),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+    assert.equal(
+      extractBackendErrorMessage("NetworkError when attempting to fetch resource."),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+    assert.equal(
+      extractBackendErrorMessage("Error: fetch failed"),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+    assert.equal(
+      extractBackendErrorMessage("TimeoutError: The operation timed out."),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+    assert.equal(
+      extractBackendErrorMessage("connect ECONNREFUSED 127.0.0.1:4002"),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+    assert.equal(
+      formatAuroError({ message: "Failed to fetch" }),
+      SERVER_UNREACHABLE_MESSAGE
+    );
+  });
+
+  it("identifies network-refused prover job items instead of treating them as sent (A3)", () => {
+    const refused = inspectProverJobItem({
+      success: false,
+      tx: "{}",
+      hash: "5JuRefused",
+      status: "rejected",
+      error: "Invalid_nonce",
+    });
+    assert.deepEqual(refused, {
+      kind: "broadcast_rejected",
+      reason: "Invalid_nonce",
+      hash: "5JuRefused",
+    });
+
+    // Empty item.error string falls back cleanly to jobError
+    const emptyItemError = inspectProverJobItem(
+      {
+        success: false,
+        hash: "  5JuRefusedTrim  ",
+        error: "   ",
+      },
+      "Fee_payer_balance_insufficient"
+    );
+    assert.deepEqual(emptyItemError, {
+      kind: "broadcast_rejected",
+      reason: "Fee_payer_balance_insufficient",
+      hash: "5JuRefusedTrim",
+    });
+
+    // Rejected status even without explicit success=false is also treated as refused
+    const rejectedByStatus = inspectProverJobItem(
+      {
+        hash: "5JuRefused2",
+        status: "rejected",
+      },
+      "Fee_payer_account_not_found"
+    );
+    assert.deepEqual(rejectedByStatus, {
+      kind: "broadcast_rejected",
+      reason: "Fee_payer_account_not_found",
+      hash: "5JuRefused2",
+    });
+
+    // Normal broadcast item with success=true and hash is treated as already_broadcast
+    const sent = inspectProverJobItem({
+      success: true,
+      hash: "5JuSentHash",
+      status: "pending",
+    });
+    assert.deepEqual(sent, {
+      kind: "already_broadcast",
+      hash: "5JuSentHash",
+    });
+
+    // D1 double-pay rule still blocks starting a fresh tx on unknown outcome after signing
+    assert.equal(
+      canStartNewTransaction({ signedByUser: true, status: "unknown" }),
+      false
     );
   });
 });

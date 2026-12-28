@@ -17,6 +17,11 @@ export interface IpfsUploadResult {
   rateLimitedLocally?: boolean;
 }
 
+const uploadedFileCache = new WeakMap<File, { cid: string; url: string }>();
+const inFlightFileUploads = new WeakMap<File, Promise<IpfsUploadResult>>();
+const uploadedSamplePathCache = new Map<string, { cid: string; url: string }>();
+const inFlightSampleUploads = new Map<string, Promise<IpfsUploadResult>>();
+
 export async function validateImageFileClient(
   file: File
 ): Promise<{ valid: true; mimeType: string; headerBytes: number[] } | { valid: false; error: string }> {
@@ -53,7 +58,9 @@ export async function validateImageFileClient(
   return { valid: true, mimeType: detectedMime, headerBytes };
 }
 
-export async function uploadImageToIpfs(file: File): Promise<IpfsUploadResult> {
+async function performUploadImageToIpfs(
+  file: File
+): Promise<IpfsUploadResult> {
   const validation = await validateImageFileClient(file);
   if (!validation.valid) {
     return { success: false, error: validation.error };
@@ -135,11 +142,29 @@ export async function uploadImageToIpfs(file: File): Promise<IpfsUploadResult> {
     };
   }
 
+  const url = publicIpfsURL({ hash: cid });
+  uploadedFileCache.set(file, { cid, url });
   return {
     success: true,
     cid,
-    url: publicIpfsURL({ hash: cid }),
+    url,
   };
+}
+
+export async function uploadImageToIpfs(file: File): Promise<IpfsUploadResult> {
+  const cached = uploadedFileCache.get(file);
+  if (cached) {
+    return { success: true, cid: cached.cid, url: cached.url };
+  }
+  const existingPromise = inFlightFileUploads.get(file);
+  if (existingPromise !== undefined) {
+    return existingPromise;
+  }
+  const promise = performUploadImageToIpfs(file).finally(() => {
+    inFlightFileUploads.delete(file);
+  });
+  inFlightFileUploads.set(file, promise);
+  return promise;
 }
 
 /**
@@ -162,22 +187,50 @@ export async function ensureIpfsImageUrl(params: {
     existing.startsWith("/img/samples/") &&
     /^\/img\/samples\/[A-Za-z0-9._-]+$/.test(existing)
   ) {
-    try {
-      const response = await fetch(existing, {
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!response.ok) {
-        return { success: false, error: "Could not load sample image." };
-      }
-      const blob = await response.blob();
-      const fileName = existing.split("/").pop() || "sample.webp";
-      const file = new File([blob], fileName, {
-        type: blob.type || "image/webp",
-      });
-      return uploadImageToIpfs(file);
-    } catch {
-      return { success: false, error: "Could not read sample image for upload." };
+    const cachedSample = uploadedSamplePathCache.get(existing);
+    if (cachedSample) {
+      return {
+        success: true,
+        cid: cachedSample.cid,
+        url: cachedSample.url,
+      };
     }
+    const existingSamplePromise = inFlightSampleUploads.get(existing);
+    if (existingSamplePromise !== undefined) {
+      return existingSamplePromise;
+    }
+    const samplePromise = (async (): Promise<IpfsUploadResult> => {
+      try {
+        const response = await fetch(existing, {
+          signal: AbortSignal.timeout(15_000),
+        });
+        if (!response.ok) {
+          return { success: false, error: "Could not load sample image." };
+        }
+        const blob = await response.blob();
+        const fileName = existing.split("/").pop() || "sample.webp";
+        const file = new File([blob], fileName, {
+          type: blob.type || "image/webp",
+        });
+        const uploaded = await uploadImageToIpfs(file);
+        if (uploaded.success && uploaded.cid && uploaded.url) {
+          uploadedSamplePathCache.set(existing, {
+            cid: uploaded.cid,
+            url: uploaded.url,
+          });
+        }
+        return uploaded;
+      } catch {
+        return {
+          success: false,
+          error: "Could not read sample image for upload.",
+        };
+      }
+    })().finally(() => {
+      inFlightSampleUploads.delete(existing);
+    });
+    inFlightSampleUploads.set(existing, samplePromise);
+    return samplePromise;
   }
   if (!isAllowedPinataIpfsUrl(existing)) {
     return {

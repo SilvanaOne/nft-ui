@@ -9,123 +9,33 @@ import {
   XCircle,
 } from "lucide-react";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
+import {
+  type GetMintStatisticsFunction,
+  type IsErrorFunction,
+  type TimeLineItem,
+  type TimelineGroup,
+  type TimelineGroupDated,
+  type TimelineGroupStatus,
+  type TimelineItemStatus,
+  addTimelineGroup,
+  deleteTimelineGroup,
+  updateTimelineGroup,
+  updateTimelineItem,
+} from "./timeline-state";
 
-export type TimelineItemStatus = "success" | "error" | "waiting" | "warning";
-
-export type TimelineGroupStatus = TimelineItemStatus | "completed";
-
-export type IsErrorFunction = () => boolean;
-export type GetMintStatisticsFunction = () => {
-  [key in "success" | "error" | "waiting"]: number;
+export {
+  type GetMintStatisticsFunction,
+  type IsErrorFunction,
+  type TimeLineItem,
+  type TimelineGroup,
+  type TimelineGroupDated,
+  type TimelineGroupStatus,
+  type TimelineItemStatus,
+  addTimelineGroup,
+  deleteTimelineGroup,
+  updateTimelineGroup,
+  updateTimelineItem,
 };
-
-export interface TimeLineItem {
-  lineId: string;
-  content: ReactNode;
-  status: TimelineItemStatus;
-}
-
-export interface TimelineGroup {
-  groupId: string;
-  status: TimelineGroupStatus;
-  title: string;
-  errorTitle?: string;
-  successTitle?: string;
-  requiredForSuccess?: string[];
-  keepOnTop?: boolean;
-  lines: TimeLineItem[];
-}
-
-export interface TimelineGroupDated extends TimelineGroup {
-  time: number;
-}
-
-export function addTimelineGroup(params: {
-  item: TimelineGroup;
-  items: TimelineGroupDated[];
-}): TimelineGroupDated[] {
-  const { item, items } = params;
-  return [
-    ...items,
-    {
-      ...item,
-      lines: [...item.lines],
-      time: Date.now(),
-    },
-  ];
-}
-
-export function updateTimelineGroup(params: {
-  items: TimelineGroupDated[];
-  groupId: string;
-  update: Partial<TimelineGroup>;
-}): TimelineGroupDated[] {
-  const { items, groupId, update } = params;
-  return items.map((item) =>
-    item.groupId === groupId
-      ? {
-          ...item,
-          ...update,
-          lines: update.lines ? [...update.lines] : item.lines,
-        }
-      : item
-  );
-}
-
-export function updateTimelineItem(params: {
-  items: TimelineGroupDated[];
-  groupId: string;
-  update: TimeLineItem;
-}): TimelineGroupDated[] {
-  const { items, groupId, update } = params;
-  return items.map((item) => {
-    if (item.groupId !== groupId) return item;
-
-    const index = item.lines.findIndex(
-      (line) => line.lineId === update.lineId
-    );
-    const nextLines =
-      index === -1
-        ? [...item.lines, update]
-        : item.lines.map((line, i) => (i === index ? update : line));
-
-    let nextStatus: TimelineGroupStatus = nextLines.some(
-      (line) => line.status === "error"
-    )
-      ? "error"
-      : nextLines.some((line) => line.status === "warning")
-        ? "warning"
-        : nextLines.some((line) => line.status === "waiting")
-          ? "waiting"
-          : "success";
-
-    if (nextStatus === "success" && item.requiredForSuccess) {
-      const allRequiredSuccess = item.requiredForSuccess.every(
-        (requiredLineId) => {
-          const line = nextLines.find((l) => l.lineId === requiredLineId);
-          return Boolean(line && line.status === "success");
-        }
-      );
-      if (!allRequiredSuccess) {
-        nextStatus = "waiting";
-      }
-    }
-
-    return {
-      ...item,
-      lines: nextLines,
-      status: nextStatus,
-    };
-  });
-}
-
-export function deleteTimelineGroup(params: {
-  items: TimelineGroupDated[];
-  groupId: string;
-}): TimelineGroupDated[] {
-  const { items, groupId } = params;
-  return items.filter((item) => item.groupId !== groupId);
-}
 
 export interface TimeLineProps {
   items: TimelineGroupDated[];

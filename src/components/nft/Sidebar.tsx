@@ -150,7 +150,7 @@ export default function Sidebar({
                     >
                       <NftImage
                         src={elm.masterNFT?.image}
-                        alt={elm.collectionName}
+                        alt=""
                         label={elm.collectionName}
                         width={36}
                         height={36}

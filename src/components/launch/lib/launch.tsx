@@ -6,7 +6,16 @@ import type {
   KeyBackupRequest,
 } from "@/components/launch/KeyBackupDialog";
 import type { TimelineGroup } from "@/components/timeline/TimeLine";
-import type { LaunchBackupArtifacts } from "@/context/launch";
+import {
+  type LaunchBackupArtifacts,
+  type PersistedLaunchStatus,
+  clearPersistedLaunchProgress,
+  writePersistedLaunchProgress,
+} from "@/context/launch";
+import {
+  LOST_OUTCOME_WARNING,
+  extractBackendErrorMessage,
+} from "@/lib/api-errors";
 import { explorerAccountUrl, getChain } from "@/lib/chain";
 import { ensureIpfsImageUrl } from "@/lib/ipfs-client";
 import { log } from "@/lib/log";
@@ -20,6 +29,7 @@ import {
 } from "./messages";
 import {
   type ProveWaitOutcome,
+  renderUnknownOutcomeNotice,
   waitForContractVerification,
   waitForProveJob,
 } from "./mina-tx";
@@ -73,12 +83,19 @@ export async function finalizeProvedLaunch(params: {
   collectionAddress: string;
   nftAddress: string;
   senderAddress?: string;
+  name?: string;
+  symbol?: string;
+  imageURL?: string;
+  initialTxHash?: string;
   updateTimelineItem: UpdateTimelineItemFunction;
   setCollectionAddress: (addr: string) => void;
   setTokenAddress: (addr: string) => void;
+  setActiveJobId?: (jobId: string | null) => void;
+  setTxHash?: (hash: string) => void;
   setIsCompleted: (done: boolean) => void;
   setCanRetryFresh: (can: boolean) => void;
   setWaitingJobId: (jobId: string | null) => void;
+  isCancelled?: () => boolean;
 }): Promise<ProveWaitOutcome> {
   const {
     jobId,
@@ -86,19 +103,50 @@ export async function finalizeProvedLaunch(params: {
     collectionAddress,
     nftAddress,
     senderAddress,
+    name,
+    symbol,
+    imageURL,
+    initialTxHash,
     updateTimelineItem,
     setCollectionAddress,
     setTokenAddress,
+    setActiveJobId,
+    setTxHash,
     setIsCompleted,
     setCanRetryFresh,
     setWaitingJobId,
+    isCancelled,
   } = params;
-
-  setCollectionAddress(collectionAddress);
-  setTokenAddress(mintType === "collection" ? collectionAddress : nftAddress);
 
   const displayAddress =
     mintType === "collection" ? collectionAddress : nftAddress;
+  setCollectionAddress(collectionAddress);
+  setTokenAddress(displayAddress);
+  setActiveJobId?.(jobId);
+
+  let latestTxHash: string | undefined = initialTxHash;
+  if (latestTxHash) {
+    setTxHash?.(latestTxHash);
+  }
+  const persistStatus = (status: PersistedLaunchStatus, lastError?: string) => {
+    if (!senderAddress || !name) return;
+    writePersistedLaunchProgress({
+      version: 1,
+      jobId,
+      txHash: latestTxHash,
+      mintType,
+      collectionAddress,
+      tokenAddress: displayAddress,
+      senderAddress,
+      name,
+      symbol: symbol || "NFT",
+      imageURL,
+      status,
+      lastError,
+    });
+  };
+  persistStatus("proving");
+
   updateTimelineItem({
     groupId: "deploy",
     update: {
@@ -136,36 +184,60 @@ export async function finalizeProvedLaunch(params: {
     updateTimelineItem,
     type: "launch",
     senderAddress,
+    knownTxHash: latestTxHash,
+    isCancelled,
+    onTxHash: (hash) => {
+      latestTxHash = hash;
+      setTxHash?.(hash);
+      persistStatus("proving");
+    },
   });
+
+  if (isCancelled?.()) {
+    return outcome;
+  }
 
   if (outcome.status === "still_waiting") {
     setWaitingJobId(outcome.jobId);
     setCanRetryFresh(false);
+    persistStatus("still_waiting");
     return outcome;
   }
 
   if (outcome.status === "failed") {
     setWaitingJobId(null);
     setCanRetryFresh(true);
+    clearPersistedLaunchProgress();
     return outcome;
   }
 
   if (outcome.status === "unknown_outcome") {
-    setWaitingJobId(null);
+    setWaitingJobId(outcome.jobId ?? null);
     setCanRetryFresh(false);
+    if (outcome.txHash) {
+      latestTxHash = outcome.txHash;
+      setTxHash?.(outcome.txHash);
+    }
+    persistStatus("unknown_outcome", outcome.error);
     return outcome;
   }
 
   setWaitingJobId(null);
-  await waitForContractVerification({
+  const verified = await waitForContractVerification({
     groupId: "deploy",
     updateTimelineItem,
     collectionAddress,
     nftAddress: mintType === "nft" ? nftAddress : undefined,
+    isCancelled,
   });
+
+  if (isCancelled?.() || !verified) {
+    return outcome;
+  }
 
   setIsCompleted(true);
   setCanRetryFresh(false);
+  persistStatus("completed");
   celebrateSuccessIfAllowed();
   return outcome;
 }
@@ -177,6 +249,9 @@ export async function launchNFT(params: {
   setCollectionAddress: (addr: string) => void;
   setTokenAddress: (addr: string) => void;
   setSenderAddress: (addr: string) => void;
+  setActiveJobId: (jobId: string | null) => void;
+  setTxHash: (hash: string) => void;
+  setHasSigned: (signed: boolean) => void;
   setBackupArtifacts: (artifacts: LaunchBackupArtifacts) => void;
   setIsCompleted: (done: boolean) => void;
   setIsInFlight: (inFlight: boolean) => void;
@@ -185,6 +260,7 @@ export async function launchNFT(params: {
   setRetrySignedPayload: (payload: SignedProvePayload | null) => void;
   onImageUploaded?: (url: string) => void;
   requestKeyBackup: (request: KeyBackupRequest) => Promise<KeyBackupOutcome>;
+  isCancelled?: () => boolean;
 }): Promise<void> {
   const {
     data,
@@ -193,6 +269,9 @@ export async function launchNFT(params: {
     setCollectionAddress,
     setTokenAddress,
     setSenderAddress,
+    setActiveJobId,
+    setTxHash,
+    setHasSigned,
     setBackupArtifacts,
     setIsCompleted,
     setIsInFlight,
@@ -201,11 +280,17 @@ export async function launchNFT(params: {
     setRetrySignedPayload,
     onImageUploaded,
     requestKeyBackup,
+    isCancelled,
   } = params;
 
   const { name, image, imageURL, banner, bannerURL, adminAddress, mintType } =
     data;
   const chain = getChain();
+  let signedByUser = false;
+  let resolvedSender = adminAddress;
+  let submittedJobId: string | undefined;
+  let latestTxHash: string | undefined;
+  let deployStarted = false;
 
   setIsInFlight(true);
   try {
@@ -259,6 +344,7 @@ export async function launchNFT(params: {
       return;
     }
 
+    resolvedSender = walletInfo.address;
     setSenderAddress(walletInfo.address);
 
     updateTimelineItem({
@@ -270,7 +356,10 @@ export async function launchNFT(params: {
       },
     });
 
+    if (isCancelled?.()) return;
+
     const deployGroup: GroupId = "deploy";
+    deployStarted = true;
     addLog({
       groupId: deployGroup,
       status: "waiting",
@@ -290,8 +379,7 @@ export async function launchNFT(params: {
         "txPrepared",
         "txSigned",
         "txProved",
-        "txSent",
-        "txIncluded",
+        "minted",
       ],
       lines: [messages.txPrepared],
     });
@@ -303,6 +391,7 @@ export async function launchNFT(params: {
         file: banner,
         existingUrl: bannerURL,
       });
+      if (isCancelled?.()) return;
       if (!bannerUpload.success || !bannerUpload.url) {
         updateTimelineItem({
           groupId: deployGroup,
@@ -346,6 +435,7 @@ export async function launchNFT(params: {
       file: image,
       existingUrl: imageURL,
     });
+    if (isCancelled?.()) return;
     if (!imageUpload.success || !imageUpload.url) {
       updateTimelineItem({
         groupId: deployGroup,
@@ -394,9 +484,20 @@ export async function launchNFT(params: {
       updateTimelineItem,
       requestKeyBackup,
       onBackupReady: setBackupArtifacts,
+      onSigned: () => {
+        signedByUser = true;
+        setHasSigned(true);
+      },
+      isCancelled,
     });
 
+    if (mintResult.success || mintResult.signedByUser) {
+      signedByUser = true;
+      setHasSigned(true);
+    }
+
     if (!mintResult.success) {
+      if (isCancelled?.() && !mintResult.signedByUser) return;
       if (mintResult.retrySignedPayload) {
         setRetrySignedPayload(mintResult.retrySignedPayload);
         setBackupArtifacts({
@@ -411,6 +512,7 @@ export async function launchNFT(params: {
       return;
     }
 
+    submittedJobId = mintResult.jobId;
     setBackupArtifacts({
       encryptedKeysJson: mintResult.encryptedKeysJson,
       keysFileName: mintResult.keysFileName,
@@ -424,24 +526,86 @@ export async function launchNFT(params: {
       collectionAddress: mintResult.collectionAddress,
       nftAddress: mintResult.nftAddress,
       senderAddress: walletInfo.address,
+      name,
+      symbol: data.symbol,
+      imageURL: finalImageUrl,
       updateTimelineItem,
       setCollectionAddress,
       setTokenAddress,
+      setActiveJobId,
+      setTxHash: (hash) => {
+        latestTxHash = hash;
+        setTxHash(hash);
+      },
       setIsCompleted,
       setCanRetryFresh,
       setWaitingJobId,
+      isCancelled,
     });
   } catch (error: unknown) {
-    const errorMsg =
-      error instanceof Error ? error.message : "Unexpected error.";
+    const errorMsg = extractBackendErrorMessage(
+      error,
+      "Unexpected error during launch."
+    );
     log.error("launch_nft_unexpected_error", { message: errorMsg });
-    addLog({
-      groupId: "error",
-      status: "error",
-      title: "Launch error",
-      lines: [{ lineId: "error", content: errorMsg, status: "error" }],
-    });
+    if (isCancelled?.()) return;
+    if (signedByUser) {
+      setCanRetryFresh(false);
+      if (submittedJobId) {
+        setWaitingJobId(submittedJobId);
+      }
+      if (deployStarted) {
+        updateTimelineItem({
+          groupId: "deploy",
+          update: {
+            lineId: "txProved",
+            content: renderUnknownOutcomeNotice({
+              message: LOST_OUTCOME_WARNING,
+              senderAddress: resolvedSender || undefined,
+              txHash: latestTxHash,
+            }),
+            status: "warning",
+          },
+          replaceWaitingLines: true,
+        });
+      } else {
+        addLog({
+          groupId: "error",
+          status: "warning",
+          title: "Check launch status",
+          lines: [
+            {
+              lineId: "error",
+              content: renderUnknownOutcomeNotice({
+                message: LOST_OUTCOME_WARNING,
+                senderAddress: resolvedSender || undefined,
+                txHash: latestTxHash,
+              }),
+              status: "warning",
+            },
+          ],
+        });
+      }
+    } else {
+      setCanRetryFresh(true);
+      if (deployStarted) {
+        updateTimelineItem({
+          groupId: "deploy",
+          update: { lineId: "error", content: errorMsg, status: "error" },
+          replaceWaitingLines: true,
+        });
+      } else {
+        addLog({
+          groupId: "error",
+          status: "error",
+          title: "Launch error",
+          lines: [{ lineId: "error", content: errorMsg, status: "error" }],
+        });
+      }
+    }
   } finally {
-    setIsInFlight(false);
+    if (!isCancelled?.()) {
+      setIsInFlight(false);
+    }
   }
 }

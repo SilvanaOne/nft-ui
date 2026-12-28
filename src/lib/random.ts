@@ -7,6 +7,7 @@ import {
   names,
   uniqueNamesGenerator,
 } from "unique-names-generator";
+import { MAX_FIELD_STRING_BYTES, utf8ByteLength } from "./validation.ts";
 
 const SAMPLE_IMAGES = [
   "/img/samples/sample-1.webp",
@@ -26,7 +27,7 @@ export function randomName(): string {
       dictionaries: [names],
       length: 1,
     });
-    if (name.length <= 30) return name;
+    if (utf8ByteLength(name) <= MAX_FIELD_STRING_BYTES) return name;
   }
   return "MinaNFT";
 }

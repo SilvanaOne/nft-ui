@@ -59,6 +59,7 @@ export function DecryptKeysDialog({
 
   const handleFileSelect = async (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
+    event.target.value = "";
     if (!file) return;
     if (file.size > MAX_KEY_FILE_BYTES) {
       setFileText("");
@@ -67,13 +68,16 @@ export function DecryptKeysDialog({
       setError("Encrypted key file must be at most 64 KB.");
       return;
     }
+    const mySession = sessionRef.current;
     try {
       const text = await file.text();
+      if (sessionRef.current !== mySession) return;
       setFileText(text);
       setFileName(file.name);
       setError(undefined);
       setDecrypted(null);
     } catch {
+      if (sessionRef.current !== mySession) return;
       setError("Could not read selected file.");
     }
   };
@@ -89,6 +93,7 @@ export function DecryptKeysDialog({
     try {
       const result = await decryptKeysFile({ fileText, password });
       if (sessionRef.current !== mySession) return;
+      setPassword("");
       setDecrypted({
         metadata: result.metadata,
         jsonText: `${JSON.stringify(result.payload, null, 2)}\n`,

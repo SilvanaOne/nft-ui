@@ -40,6 +40,7 @@ export type LineId =
 export type UpdateTimelineItemFunction = (params: {
   groupId: string;
   update: TimeLineItem;
+  replaceWaitingLines?: boolean;
 }) => void;
 
 export const messages: { [key in LineId]: TimeLineItem } = {

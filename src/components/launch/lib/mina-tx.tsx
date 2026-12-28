@@ -10,6 +10,7 @@ import {
 import {
   LOST_OUTCOME_WARNING,
   extractBackendErrorMessage,
+  inspectProverJobItem,
 } from "@/lib/api-errors";
 import { explorerAccountUrl, explorerTransactionUrl } from "@/lib/chain";
 import { log } from "@/lib/log";
@@ -24,12 +25,18 @@ import {
 const PROVE_WAIT_MS = 15 * 60 * 1000;
 const SEND_RETRY_WINDOW_MS = 30 * 60 * 1000;
 const TX_INCLUSION_TIMEOUT_MS = 60 * 60 * 1000;
+const REJECTED_TX_VERIFY_MS = 2 * 60 * 1000;
 
 export type ProveWaitOutcome =
   | { status: "applied" }
   | { status: "failed"; error: string }
   | { status: "still_waiting"; jobId: string }
-  | { status: "unknown_outcome"; error: string };
+  | {
+      status: "unknown_outcome";
+      error: string;
+      jobId?: string;
+      txHash?: string;
+    };
 
 export function renderUnknownOutcomeNotice(params: {
   message: string;
@@ -112,11 +119,31 @@ export async function waitForProveJob(params: {
   updateTimelineItem: UpdateTimelineItemFunction;
   type: TokenAction | "launch";
   senderAddress?: string;
+  knownTxHash?: string;
+  onTxHash?: (hash: string) => void;
+  rejectedVerifyWindowMs?: number;
+  isCancelled?: () => boolean;
 }): Promise<ProveWaitOutcome> {
-  const { jobId, groupId, updateTimelineItem, type, senderAddress } = params;
+  const {
+    jobId,
+    groupId,
+    updateTimelineItem,
+    type,
+    senderAddress,
+    knownTxHash,
+    onTxHash,
+    rejectedVerifyWindowMs = REJECTED_TX_VERIFY_MS,
+    isCancelled,
+  } = params;
 
   const startedAt = Date.now();
+  if (isCancelled?.()) {
+    return { status: "still_waiting", jobId };
+  }
   let result = await safeGetResult(jobId);
+  if (isCancelled?.()) {
+    return { status: "still_waiting", jobId };
+  }
   let jobStatus =
     result.success && result.results?.jobStatus
       ? result.results.jobStatus
@@ -127,6 +154,9 @@ export async function waitForProveJob(params: {
     jobStatus !== "used" &&
     jobStatus !== "failed"
   ) {
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
     if (Date.now() - startedAt >= PROVE_WAIT_MS) {
       // C6: Do NOT mark failed after 15 minutes; let user check the same jobId again.
       updateTimelineItem({
@@ -158,6 +188,9 @@ export async function waitForProveJob(params: {
       return { status: "still_waiting", jobId };
     }
     await sleep(10_000);
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
     result = await safeGetResult(jobId);
     jobStatus =
       result.success && result.results?.jobStatus
@@ -173,18 +206,24 @@ export async function waitForProveJob(params: {
         content: renderUnknownOutcomeNotice({
           message: LOST_OUTCOME_WARNING,
           senderAddress,
+          txHash: knownTxHash,
         }),
         status: "warning",
       },
     });
     log.error("prove_job_result_missing", { message: LOST_OUTCOME_WARNING });
-    return { status: "unknown_outcome", error: LOST_OUTCOME_WARNING };
+    return {
+      status: "unknown_outcome",
+      error: LOST_OUTCOME_WARNING,
+      jobId,
+      ...(knownTxHash ? { txHash: knownTxHash } : {}),
+    };
   }
 
   const jobItems = result.results.results ?? [];
 
   if (jobStatus === "failed") {
-    const itemsWithHash = jobItems.filter((item) => Boolean(item?.hash));
+    const itemsWithHash = jobItems.filter((item) => Boolean(item?.hash?.trim()));
     if (itemsWithHash.length === 0) {
       const errorMsg = extractBackendErrorMessage(
         result.results.error ?? jobItems[0]?.error,
@@ -202,18 +241,83 @@ export async function waitForProveJob(params: {
       return { status: "failed", error: errorMsg };
     }
 
-    // D1: A hash already exists on a "failed" job -> it may have been broadcast; check on-chain
-    if (itemsWithHash.length === 1 && itemsWithHash[0]?.hash) {
-      return waitForMinaTx({
-        hash: itemsWithHash[0].hash,
+    // D1 + A3 + H4: A hash already exists on a "failed" job -> update txProved out of "waiting"
+    // and route through inspectProverJobItem so rejected items check briefly with their reason.
+    if (itemsWithHash.length === 1 && itemsWithHash[0]) {
+      const singleItem = itemsWithHash[0];
+      const decision = inspectProverJobItem(singleItem, result.results.error);
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txProved",
+          content:
+            decision.kind === "broadcast_rejected"
+              ? "Transaction is proved"
+              : "Proof job reported an error after producing a transaction hash; checking on-chain status.",
+          status: decision.kind === "broadcast_rejected" ? "success" : "warning",
+        },
+      });
+      if (decision.kind === "broadcast_rejected") {
+        if (decision.hash) {
+          onTxHash?.(decision.hash);
+        }
+        const rejectedOutcome = await waitForRejectedMinaTx({
+          reason: decision.reason,
+          hash: decision.hash,
+          groupId,
+          lineId: "",
+          updateTimelineItem,
+          senderAddress,
+          jobId,
+          verifyWindowMs: rejectedVerifyWindowMs,
+          isCancelled,
+        });
+        if (rejectedOutcome.status === "applied") {
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: "minted",
+              content: "Transaction confirmed on Mina.",
+              status: "success",
+            },
+          });
+        }
+        return rejectedOutcome;
+      }
+      const singleHash = singleItem.hash?.trim() ?? "";
+      onTxHash?.(singleHash);
+      const txOutcome = await waitForMinaTx({
+        hash: singleHash,
         groupId,
         lineId: "",
         updateTimelineItem,
         type,
         senderAddress,
+        jobId,
+        isCancelled,
       });
+      if (txOutcome.status === "applied") {
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: "txProved",
+            content: "Transaction is proved",
+            status: "success",
+          },
+        });
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: "minted",
+            content: "Transaction confirmed on Mina.",
+            status: "success",
+          },
+        });
+      }
+      return txOutcome;
     }
 
+    const firstHash = itemsWithHash[0]?.hash?.trim();
     updateTimelineItem({
       groupId,
       update: {
@@ -221,7 +325,7 @@ export async function waitForProveJob(params: {
         content: renderUnknownOutcomeNotice({
           message: LOST_OUTCOME_WARNING,
           senderAddress,
-          txHash: itemsWithHash[0]?.hash,
+          txHash: firstHash,
         }),
         status: "warning",
       },
@@ -229,7 +333,12 @@ export async function waitForProveJob(params: {
     log.error("prove_job_failed_after_broadcast", {
       message: LOST_OUTCOME_WARNING,
     });
-    return { status: "unknown_outcome", error: LOST_OUTCOME_WARNING };
+    return {
+      status: "unknown_outcome",
+      error: LOST_OUTCOME_WARNING,
+      jobId,
+      ...(firstHash ? { txHash: firstHash } : {}),
+    };
   }
 
   // jobStatus is "finished" or "used": missing payload/hash is ambiguous, never a safe fresh retry
@@ -246,12 +355,18 @@ export async function waitForProveJob(params: {
         content: renderUnknownOutcomeNotice({
           message: notice,
           senderAddress,
+          txHash: knownTxHash,
         }),
         status: "warning",
       },
     });
     log.error("prove_job_missing_payload", { message: notice });
-    return { status: "unknown_outcome", error: notice };
+    return {
+      status: "unknown_outcome",
+      error: notice,
+      jobId,
+      ...(knownTxHash ? { txHash: knownTxHash } : {}),
+    };
   }
 
   // Plain text job ID without retired third-party explorer link
@@ -269,140 +384,397 @@ export async function waitForProveJob(params: {
   for (let i = 0; i < jobItems.length; i += 1) {
     const txResult = jobItems[i];
     if (!txResult) continue;
-    const transaction = txResult.tx;
-    const hash = txResult.hash;
     const lineSuffix = jobItems.length > 1 ? ` ${i + 1}` : "";
+    const decision = inspectProverJobItem(txResult, result.results.error);
 
-    if (hash) {
+    if (decision.kind === "broadcast_rejected") {
+      if (decision.hash) {
+        onTxHash?.(decision.hash);
+      }
+      includedPromises.push(
+        waitForRejectedMinaTx({
+          reason: decision.reason,
+          hash: decision.hash,
+          groupId,
+          lineId: lineSuffix,
+          updateTimelineItem,
+          senderAddress,
+          jobId,
+          verifyWindowMs: rejectedVerifyWindowMs,
+          isCancelled,
+        })
+      );
+      continue;
+    }
+
+    if (decision.kind === "already_broadcast") {
+      onTxHash?.(decision.hash);
       includedPromises.push(
         waitForMinaTx({
-          hash,
+          hash: decision.hash,
           groupId,
           lineId: lineSuffix,
           updateTimelineItem,
           type,
           senderAddress,
+          jobId,
+          isCancelled,
         })
       );
-    } else {
+      continue;
+    }
+
+    // H2: If a client-broadcast hash is already known from a resumed launch, poll its on-chain status directly
+    // instead of re-invoking sendTransaction(tx).
+    if (decision.kind === "needs_client_send" && knownTxHash && jobItems.length === 1) {
+      onTxHash?.(knownTxHash);
+      includedPromises.push(
+        waitForMinaTx({
+          hash: knownTxHash,
+          groupId,
+          lineId: lineSuffix,
+          updateTimelineItem,
+          type,
+          senderAddress,
+          jobId,
+          isCancelled,
+        })
+      );
+      continue;
+    }
+
+    updateTimelineItem({
+      groupId,
+      update: {
+        ...messages.txSent,
+        lineId: `txSent${lineSuffix}`,
+      },
+    });
+
+    if (decision.kind === "missing_payload") {
+      const notice =
+        "Prover finished without returning a transaction payload or hash. Please check your account before starting a new transaction.";
       updateTimelineItem({
         groupId,
         update: {
-          ...messages.txSent,
           lineId: `txSent${lineSuffix}`,
+          content: renderUnknownOutcomeNotice({
+            message: notice,
+            senderAddress,
+          }),
+          status: "warning",
         },
       });
-
-      if (!transaction) {
-        const notice =
-          "Prover finished without returning a transaction payload or hash. Please check your account before starting a new transaction.";
-        updateTimelineItem({
-          groupId,
-          update: {
-            lineId: `txSent${lineSuffix}`,
-            content: renderUnknownOutcomeNotice({
-              message: notice,
-              senderAddress,
-            }),
-            status: "warning",
-          },
-        });
-        return { status: "unknown_outcome", error: notice };
-      }
-
-      const sendStart = Date.now();
-      let sendResult = await safeSendTransaction(transaction);
-      let attempt = 1;
-
-      // D1: Only repeat sendTransaction with the exact same proved transaction on transient errors
-      while (
-        !sendResult.success &&
-        sendResult.recoveryAction === "retry_same_proved_tx" &&
-        Date.now() - sendStart < SEND_RETRY_WINDOW_MS &&
-        attempt < 10
-      ) {
-        attempt += 1;
-        updateTimelineItem({
-          groupId,
-          update: {
-            lineId: `txSent${lineSuffix}`,
-            content: `${sendResult.error} Retrying the same proved transaction (attempt ${attempt})...`,
-            status: "waiting",
-          },
-        });
-        await sleep(5000 * Math.min(attempt, 6));
-        sendResult = await safeSendTransaction(transaction);
-      }
-
-      if (!sendResult.success) {
-        // D1: After user signing and proving (with sendTransaction: true), NEVER return
-        // status: "failed" on sendTransaction errors (e.g. HTTP 400 Invalid_nonce on retry
-        // after an earlier attempt already reached Mina), because that would unlock a fresh
-        // transaction with a new nonce. Always treat as unknown_outcome with Minascan link.
-        const isLostOutcome =
-          sendResult.recoveryAction === "retry_same_proved_tx" ||
-          sendResult.recoveryAction === "warn_unknown_outcome";
-        const contentText = isLostOutcome
-          ? LOST_OUTCOME_WARNING
-          : `${sendResult.error} ${LOST_OUTCOME_WARNING}`;
-        updateTimelineItem({
-          groupId,
-          update: {
-            lineId: `txSent${lineSuffix}`,
-            content: renderUnknownOutcomeNotice({
-              message: contentText,
-              senderAddress,
-            }),
-            status: "warning",
-          },
-        });
-        log.error("send_tx_unknown_outcome", { message: contentText });
-        return { status: "unknown_outcome", error: contentText };
-      }
-
-      const sentHash = sendResult.reply.hash;
-      if (!sentHash) {
-        const backendMsg = extractBackendErrorMessage(
-          sendResult.reply.error,
-          "Transaction broadcast did not return a hash."
-        );
-        const combined = `${backendMsg} ${LOST_OUTCOME_WARNING}`;
-        updateTimelineItem({
-          groupId,
-          update: {
-            lineId: `txSent${lineSuffix}`,
-            content: renderUnknownOutcomeNotice({
-              message: combined,
-              senderAddress,
-            }),
-            status: "warning",
-          },
-        });
-        log.error("send_tx_missing_hash", { message: backendMsg });
-        return { status: "unknown_outcome", error: combined };
-      }
-
       includedPromises.push(
-        waitForMinaTx({
+        Promise.resolve({ status: "unknown_outcome", error: notice, jobId })
+      );
+      continue;
+    }
+
+    const transaction = decision.tx;
+    includedPromises.push(
+      (async (): Promise<ProveWaitOutcome> => {
+        if (isCancelled?.()) {
+          return { status: "still_waiting", jobId };
+        }
+        const sendStart = Date.now();
+        let sendResult = await safeSendTransaction(transaction);
+        let attempt = 1;
+
+        // D1: Only repeat sendTransaction with the exact same proved transaction on transient errors
+        while (
+          !isCancelled?.() &&
+          !sendResult.success &&
+          sendResult.recoveryAction === "retry_same_proved_tx" &&
+          Date.now() - sendStart < SEND_RETRY_WINDOW_MS &&
+          attempt < 10
+        ) {
+          attempt += 1;
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: `txSent${lineSuffix}`,
+              content: `${sendResult.error} Retrying the same proved transaction (attempt ${attempt})...`,
+              status: "waiting",
+            },
+          });
+          await sleep(5000 * Math.min(attempt, 6));
+          if (isCancelled?.()) {
+            return { status: "still_waiting", jobId };
+          }
+          sendResult = await safeSendTransaction(transaction);
+        }
+
+        if (isCancelled?.()) {
+          return { status: "still_waiting", jobId };
+        }
+
+        if (!sendResult.success) {
+          // D1: After user signing and proving (with sendTransaction: true), NEVER return
+          // status: "failed" on sendTransaction errors (e.g. HTTP 400 Invalid_nonce on retry
+          // after an earlier attempt already reached Mina), because that would unlock a fresh
+          // transaction with a new nonce. Always treat as unknown_outcome with Minascan link.
+          const isLostOutcome =
+            sendResult.recoveryAction === "retry_same_proved_tx" ||
+            sendResult.recoveryAction === "warn_unknown_outcome";
+          const contentText = isLostOutcome
+            ? LOST_OUTCOME_WARNING
+            : `${sendResult.error} ${LOST_OUTCOME_WARNING}`;
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: `txSent${lineSuffix}`,
+              content: renderUnknownOutcomeNotice({
+                message: contentText,
+                senderAddress,
+              }),
+              status: "warning",
+            },
+          });
+          log.error("send_tx_unknown_outcome", { message: contentText });
+          return { status: "unknown_outcome", error: contentText, jobId };
+        }
+
+        const sentHash = sendResult.reply.hash?.trim();
+        if (!sentHash) {
+          const backendMsg = extractBackendErrorMessage(
+            sendResult.reply.error,
+            "Transaction broadcast did not return a hash."
+          );
+          const combined = `${backendMsg} ${LOST_OUTCOME_WARNING}`;
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: `txSent${lineSuffix}`,
+              content: renderUnknownOutcomeNotice({
+                message: combined,
+                senderAddress,
+              }),
+              status: "warning",
+            },
+          });
+          log.error("send_tx_missing_hash", { message: backendMsg });
+          return { status: "unknown_outcome", error: combined, jobId };
+        }
+
+        onTxHash?.(sentHash);
+        return waitForMinaTx({
           hash: sentHash,
           groupId,
           lineId: lineSuffix,
           updateTimelineItem,
           type,
           senderAddress,
-        })
-      );
-    }
+          jobId,
+          isCancelled,
+        });
+      })()
+    );
   }
 
-  for (const promise of includedPromises) {
-    const outcome = await promise;
-    if (outcome.status !== "applied") {
-      return outcome;
+  // H1: Await every item and reduce conservatively so a failed item never unlocks fresh retry
+  // while a sibling item is applied, pending, or unknown_outcome.
+  const outcomes = await Promise.all(includedPromises);
+  const stillWaiting = outcomes.find((o) => o.status === "still_waiting");
+  if (stillWaiting) return stillWaiting;
+
+  const unknownOutcome = outcomes.find((o) => o.status === "unknown_outcome");
+  if (unknownOutcome) return unknownOutcome;
+
+  const appliedCount = outcomes.filter((o) => o.status === "applied").length;
+  const failedOutcome = outcomes.find((o) => o.status === "failed");
+  if (failedOutcome) {
+    if (appliedCount > 0) {
+      const partialNotice = `One transaction failed (${failedOutcome.error}), while another transaction in this batch succeeded. ${LOST_OUTCOME_WARNING}`;
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txIncluded",
+          content: renderUnknownOutcomeNotice({
+            message: partialNotice,
+            senderAddress,
+          }),
+          status: "warning",
+        },
+      });
+      return { status: "unknown_outcome", error: partialNotice, jobId };
     }
+    return failedOutcome;
   }
 
+  updateTimelineItem({
+    groupId,
+    update: {
+      lineId: "minted",
+      content: "Transaction confirmed on Mina.",
+      status: "success",
+    },
+  });
   return { status: "applied" };
+}
+
+async function waitForRejectedMinaTx(params: {
+  reason: string;
+  hash?: string;
+  groupId: string;
+  lineId: string;
+  updateTimelineItem: UpdateTimelineItemFunction;
+  senderAddress?: string;
+  jobId: string;
+  verifyWindowMs: number;
+  isCancelled?: () => boolean;
+}): Promise<ProveWaitOutcome> {
+  const {
+    reason,
+    hash,
+    groupId,
+    lineId,
+    updateTimelineItem,
+    senderAddress,
+    jobId,
+    verifyWindowMs,
+    isCancelled,
+  } = params;
+
+  const baseMessage = `The network refused the transaction${lineId}: ${reason}.`;
+  const finalNotice = `${baseMessage} ${LOST_OUTCOME_WARNING}`;
+
+  if (!hash) {
+    updateTimelineItem({
+      groupId,
+      update: {
+        lineId: `txSent${lineId}`,
+        content: renderUnknownOutcomeNotice({
+          message: finalNotice,
+          senderAddress,
+        }),
+        status: "warning",
+      },
+    });
+    log.error("prove_job_tx_rejected", { message: baseMessage });
+    return {
+      status: "unknown_outcome",
+      error: finalNotice,
+      jobId,
+    };
+  }
+
+  updateTimelineItem({
+    groupId,
+    update: {
+      lineId: `txSent${lineId}`,
+      content: renderUnknownOutcomeNotice({
+        message: `${baseMessage} Checking on-chain status briefly...`,
+        senderAddress,
+        txHash: hash,
+      }),
+      status: "warning",
+    },
+  });
+
+  const encodedHash = encodeURIComponent(hash);
+  const start = Date.now();
+  const pollIntervalMs = 10_000;
+
+  while (true) {
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
+    const statusRes = await safeGetTransactionStatus(hash);
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
+    if (statusRes.success) {
+      const txState = statusRes.status.status;
+      if (txState === "applied") {
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: `txSent${lineId}`,
+            content: (
+              <>
+                Transaction{lineId} is{" "}
+                <a
+                  href={`${explorerTransactionUrl()}${encodedHash}`}
+                  className="text-accent hover:underline dark:text-accent-light"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  sent
+                </a>{" "}
+                (<span className="font-mono text-xs">{hash.slice(0, 14)}…</span>)
+              </>
+            ),
+            status: "success",
+          },
+        });
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: `txIncluded${lineId}`,
+            content: (
+              <>
+                Transaction{lineId} is{" "}
+                <a
+                  href={`${explorerTransactionUrl()}${encodedHash}`}
+                  className="text-accent hover:underline dark:text-accent-light"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  included
+                </a>{" "}
+                in the block
+              </>
+            ),
+            status: "success",
+          },
+        });
+        return { status: "applied" };
+      }
+
+      if (txState === "failed") {
+        const failReason = statusRes.status.error
+          ? `Transaction${lineId} failed: ${statusRes.status.error}`
+          : baseMessage;
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: `txSent${lineId}`,
+            content: failReason,
+            status: "error",
+          },
+        });
+        log.error("mina_tx_failed", { message: failReason });
+        return { status: "failed", error: failReason };
+      }
+    }
+
+    const elapsed = Date.now() - start;
+    if (elapsed >= verifyWindowMs) {
+      break;
+    }
+    await sleep(Math.min(pollIntervalMs, verifyWindowMs - elapsed));
+  }
+
+  updateTimelineItem({
+    groupId,
+    update: {
+      lineId: `txSent${lineId}`,
+      content: renderUnknownOutcomeNotice({
+        message: finalNotice,
+        senderAddress,
+        txHash: hash,
+      }),
+      status: "warning",
+    },
+  });
+  log.error("prove_job_tx_rejected", { message: baseMessage });
+  return {
+    status: "unknown_outcome",
+    error: finalNotice,
+    jobId,
+    txHash: hash,
+  };
 }
 
 export async function waitForMinaTx(params: {
@@ -412,8 +784,18 @@ export async function waitForMinaTx(params: {
   updateTimelineItem: UpdateTimelineItemFunction;
   type: TokenAction | "launch";
   senderAddress?: string;
+  jobId?: string;
+  isCancelled?: () => boolean;
 }): Promise<ProveWaitOutcome> {
-  const { hash, groupId, lineId, updateTimelineItem, senderAddress } = params;
+  const {
+    hash,
+    groupId,
+    lineId,
+    updateTimelineItem,
+    senderAddress,
+    jobId,
+    isCancelled,
+  } = params;
   const encodedHash = encodeURIComponent(hash);
 
   const txSentMsg = (
@@ -452,7 +834,17 @@ export async function waitForMinaTx(params: {
   const start = Date.now();
 
   while (Date.now() - start < TX_INCLUSION_TIMEOUT_MS) {
+    if (isCancelled?.()) {
+      return jobId
+        ? { status: "still_waiting", jobId }
+        : { status: "unknown_outcome", error: LOST_OUTCOME_WARNING, txHash: hash };
+    }
     const statusRes = await safeGetTransactionStatus(hash);
+    if (isCancelled?.()) {
+      return jobId
+        ? { status: "still_waiting", jobId }
+        : { status: "unknown_outcome", error: LOST_OUTCOME_WARNING, txHash: hash };
+    }
     if (statusRes.success) {
       const txState = statusRes.status.status;
       if (txState === "applied") {
@@ -475,14 +867,6 @@ export async function waitForMinaTx(params: {
           update: {
             lineId: `txIncluded${lineId}`,
             content: successSentMsg,
-            status: "success",
-          },
-        });
-        updateTimelineItem({
-          groupId,
-          update: {
-            lineId: "minted",
-            content: "Transaction confirmed on Mina.",
             status: "success",
           },
         });
@@ -514,6 +898,12 @@ export async function waitForMinaTx(params: {
     await sleep(delay);
   }
 
+  if (isCancelled?.()) {
+    return jobId
+      ? { status: "still_waiting", jobId }
+      : { status: "unknown_outcome", error: LOST_OUTCOME_WARNING, txHash: hash };
+  }
+
   // Timed out after 60 minutes without "applied" or "failed"
   const timeoutMsg = `Transaction${lineId} is still pending after 60 minutes. Check your account on the Mina explorer before trying again.`;
   updateTimelineItem({
@@ -528,7 +918,7 @@ export async function waitForMinaTx(params: {
       status: "warning",
     },
   });
-  return { status: "unknown_outcome", error: timeoutMsg };
+  return { status: "unknown_outcome", error: timeoutMsg, jobId, txHash: hash };
 }
 
 export async function waitForContractVerification(params: {
@@ -536,16 +926,34 @@ export async function waitForContractVerification(params: {
   nftAddress?: string;
   groupId: GroupId;
   updateTimelineItem: UpdateTimelineItemFunction;
+  isCancelled?: () => boolean;
 }): Promise<boolean> {
-  const { groupId, updateTimelineItem, collectionAddress, nftAddress } = params;
+  const {
+    groupId,
+    updateTimelineItem,
+    collectionAddress,
+    nftAddress,
+    isCancelled,
+  } = params;
+
+  updateTimelineItem({
+    groupId,
+    update: messages.contractStateVerified,
+  });
 
   let verified = false;
   for (let count = 0; count < 60; count += 1) {
+    if (isCancelled?.()) {
+      return false;
+    }
     try {
       const info = await getNFTInfo({
         collectionAddress,
         nftAddress,
       });
+      if (isCancelled?.()) {
+        return false;
+      }
       if (info.success) {
         verified = true;
         break;
@@ -554,6 +962,9 @@ export async function waitForContractVerification(params: {
       // Transient transport error; keep polling
     }
     await sleep(10_000);
+  }
+  if (isCancelled?.()) {
+    return false;
   }
 
   if (!verified) {

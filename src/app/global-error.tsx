@@ -1,11 +1,27 @@
 "use client";
 
+import { useEffect } from "react";
+import { log } from "@/lib/log";
+
 export default function GlobalError({
+  error,
   reset,
 }: {
   error: Error & { digest?: string };
   reset: () => void;
 }) {
+  useEffect(() => {
+    const onCreate =
+      typeof window !== "undefined" &&
+      (window.location.pathname === "/create" ||
+        window.location.pathname.startsWith("/create/"));
+    log.error("global_error_boundary", {
+      code: error?.digest ?? "GLOBAL_ERROR",
+      message: onCreate
+        ? "Unexpected global error on /create"
+        : error?.message || "Unexpected global error",
+    });
+  }, [error]);
   return (
     <html lang="en">
       <body className="flex min-h-screen flex-col items-center justify-center bg-white px-6 text-center text-jacarta-700 dark:bg-jacarta-900 dark:text-white">

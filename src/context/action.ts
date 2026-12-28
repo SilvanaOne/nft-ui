@@ -32,12 +32,13 @@ export type TokenActionStatistics = { [key in TimelineItemStatus]: number };
 
 export interface ActionRecoveryMeta {
   canRetryFresh: boolean;
+  hasSigned: boolean;
   isCompleted: boolean;
   isInFlight: boolean;
   updatedPriceRaw: string | null;
   retrySignedPayload: SignedActionPayload | null;
   hasRetriedSigned: boolean;
-  waitingJob: { jobId: string; groupId: string } | null;
+  waitingJob: { jobId: string; groupId: string; txHash?: string } | null;
   senderAddress: string | null;
 }
 
@@ -70,6 +71,7 @@ export interface UpdateTimelineGroupAction extends ActionTab {
 export interface UpdateTimelineItemAction extends ActionTab {
   groupId: string;
   update: TimeLineItem;
+  replaceWaitingLines?: boolean;
 }
 
 export interface DeleteTimelineGroupAction extends ActionTab {
@@ -87,6 +89,7 @@ export interface PatchRecoveryAction extends ActionTab {
 function defaultRecoveryMeta(): ActionRecoveryMeta {
   return {
     canRetryFresh: false,
+    hasSigned: false,
     isCompleted: false,
     isInFlight: false,
     updatedPriceRaw: null,
@@ -246,6 +249,7 @@ export const createTransactionStore = (
             items: current.timelineItems,
             groupId: payload.groupId,
             update: payload.update,
+            replaceWaitingLines: payload.replaceWaitingLines,
           });
           const { statistics, isErrorNow } = calculateStatistics(updatedItems);
           return {

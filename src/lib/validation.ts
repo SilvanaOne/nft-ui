@@ -12,6 +12,8 @@ export const MAX_CLIENT_LOG_BODY_BYTES = 4096;
 export const MAX_COLLECTIONS_PER_TX_QUERY = 20;
 export const MAX_FAVORITE_IDS_PER_QUERY = 100;
 export const MAX_ALGOLIA_HITS_PER_PAGE = 100;
+export const MAX_FIELD_STRING_BYTES = 30;
+export const MAX_SYMBOL_BYTES = 6;
 
 const MINA_ADDRESS_RE = /^B62[1-9A-HJ-NP-Za-km-z]{52}$/;
 const IPFS_CID_V0_RE = /^Qm[1-9A-HJ-NP-Za-km-z]{44}$/;
@@ -433,13 +435,67 @@ export function sanitizeTextInput(
   return trimmed;
 }
 
+export function utf8ByteLength(value: string): number {
+  return new TextEncoder().encode(value).byteLength;
+}
+
+export type FieldByteValidationResult =
+  | { valid: true; trimmed: string; byteLength: number }
+  | { valid: false; byteLength: number; error: string };
+
+export function validateFieldByteLength(
+  value: unknown,
+  fieldLabel: string,
+  maxBytes = MAX_FIELD_STRING_BYTES,
+  options: { rejectOuterWhitespace?: boolean } = {}
+): FieldByteValidationResult {
+  if (typeof value !== "string") {
+    return { valid: false, byteLength: 0, error: `Enter a ${fieldLabel}.` };
+  }
+  if (!value.isWellFormed()) {
+    return {
+      valid: false,
+      byteLength: utf8ByteLength(value),
+      error: `The ${fieldLabel} contains invalid Unicode characters.`,
+    };
+  }
+  if (hasControlChars(value)) {
+    return {
+      valid: false,
+      byteLength: utf8ByteLength(value),
+      error: `The ${fieldLabel} contains invalid control characters.`,
+    };
+  }
+  const trimmed = value.trim();
+  if (trimmed.length === 0) {
+    return { valid: false, byteLength: 0, error: `Enter a ${fieldLabel}.` };
+  }
+  if (options.rejectOuterWhitespace && value !== trimmed) {
+    return {
+      valid: false,
+      byteLength: utf8ByteLength(value),
+      error: `The ${fieldLabel} cannot start or end with spaces.`,
+    };
+  }
+  const byteLength = utf8ByteLength(trimmed);
+  if (byteLength > maxBytes) {
+    return {
+      valid: false,
+      byteLength,
+      error: `The ${fieldLabel} is too long: ${byteLength} of ${maxBytes} bytes. Letters outside the Latin alphabet need 2 to 4 bytes.`,
+    };
+  }
+  return { valid: true, trimmed, byteLength };
+}
+
 export function truncateUtf8Bytes(value: string, maxBytes: number): string {
   if (maxBytes <= 0 || value.length === 0) return "";
+  const safeValue = value.isWellFormed() ? value : value.toWellFormed();
   const encoder = new TextEncoder();
-  if (encoder.encode(value).byteLength <= maxBytes) return value;
+  if (encoder.encode(safeValue).byteLength <= maxBytes) return safeValue;
   let result = "";
   let usedBytes = 0;
-  for (const ch of value) {
+  for (const ch of safeValue) {
     const chBytes = encoder.encode(ch).byteLength;
     if (usedBytes + chBytes > maxBytes) break;
     result += ch;

@@ -28,10 +28,22 @@ export default function Nav({ onNavigate }: NavProps) {
   return (
     <>
       <li>
-        {/* Full document navigation guarantees third-party scripts (Zendesk/GA) are absent on /create */}
+        {/* Full document navigation guarantees third-party analytics scripts are absent on /create */}
         <a
           href="/create"
-          onClick={onNavigate}
+          onClick={(e) => {
+            if (
+              pathname === "/create" &&
+              !e.metaKey &&
+              !e.ctrlKey &&
+              !e.shiftKey &&
+              !e.altKey
+            ) {
+              e.preventDefault();
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }
+            onNavigate?.();
+          }}
           aria-current={isCreate ? "page" : undefined}
           className={linkClass(isCreate)}
         >
@@ -40,38 +52,71 @@ export default function Nav({ onNavigate }: NavProps) {
       </li>
 
       <li>
-        <Link
-          href="/"
-          onClick={onNavigate}
-          aria-current={isExplore ? "page" : undefined}
-          className={linkClass(isExplore)}
-        >
-          Explore
-        </Link>
+        {isCreate ? (
+          <a
+            href="/"
+            onClick={onNavigate}
+            aria-current={isExplore ? "page" : undefined}
+            className={linkClass(isExplore)}
+          >
+            Explore
+          </a>
+        ) : (
+          <Link
+            href="/"
+            onClick={onNavigate}
+            aria-current={isExplore ? "page" : undefined}
+            className={linkClass(isExplore)}
+          >
+            Explore
+          </Link>
+        )}
       </li>
 
       {address && (
         <li>
-          <Link
-            href={`/user/${address}`}
-            onClick={onNavigate}
-            aria-current={isMyNfts ? "page" : undefined}
-            className={linkClass(isMyNfts)}
-          >
-            My NFTs
-          </Link>
+          {isCreate ? (
+            <a
+              href={`/user/${address}`}
+              onClick={onNavigate}
+              aria-current={isMyNfts ? "page" : undefined}
+              className={linkClass(isMyNfts)}
+            >
+              My NFTs
+            </a>
+          ) : (
+            <Link
+              href={`/user/${address}`}
+              onClick={onNavigate}
+              aria-current={isMyNfts ? "page" : undefined}
+              className={linkClass(isMyNfts)}
+            >
+              My NFTs
+            </Link>
+          )}
         </li>
       )}
 
       <li>
-        <Link
-          href="/leaderboard"
-          onClick={onNavigate}
-          aria-current={isLeaderboard ? "page" : undefined}
-          className={linkClass(isLeaderboard)}
-        >
-          Leaderboard
-        </Link>
+        {isCreate ? (
+          <a
+            href="/leaderboard"
+            onClick={onNavigate}
+            aria-current={isLeaderboard ? "page" : undefined}
+            className={linkClass(isLeaderboard)}
+          >
+            Leaderboard
+          </a>
+        ) : (
+          <Link
+            href="/leaderboard"
+            onClick={onNavigate}
+            aria-current={isLeaderboard ? "page" : undefined}
+            className={linkClass(isLeaderboard)}
+          >
+            Leaderboard
+          </Link>
+        )}
       </li>
 
       <li>

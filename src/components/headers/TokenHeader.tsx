@@ -11,7 +11,8 @@ import { AddressContext } from "@/context/address";
 import { SearchContext } from "@/context/search";
 import { getChain, getChainId, getSiteName } from "@/lib/chain";
 import { shortenString } from "@/lib/short";
-import { connectWallet, getWalletInfo } from "@/lib/wallet";
+import { isValidMinaAddress } from "@/lib/validation";
+import { connectWallet, getAuroProvider, getWalletInfo } from "@/lib/wallet";
 import Nav from "./component/Nav";
 import { ThemeToggle } from "./component/ThemeToggle";
 
@@ -28,6 +29,8 @@ export default function TokenHeader({ showSearch = true }: TokenHeaderProps) {
   const [scrolled, setScrolled] = useState(false);
   const [openForPath, setOpenForPath] = useState<string | null>(null);
   const mobileMenuOpen = openForPath === pathname;
+  const isCreateRoute =
+    pathname === "/create" || Boolean(pathname?.startsWith("/create/"));
 
   const closeMobileMenu = useCallback(() => {
     setOpenForPath(null);
@@ -64,22 +67,55 @@ export default function TokenHeader({ showSearch = true }: TokenHeaderProps) {
     };
   }, [mobileMenuOpen, closeMobileMenu]);
 
-  // Silently read already-connected wallet only if on the active chain
+  // Silently read already-connected wallet and react immediately to Auro account/network changes
   useEffect(() => {
     let cancelled = false;
+    let syncSeq = 0;
     const expectedChain = getChainId();
-    void (async () => {
-      const walletInfo = await getWalletInfo();
-      if (!cancelled) {
+    const syncWallet = () => {
+      const seq = ++syncSeq;
+      void getWalletInfo().then((walletInfo) => {
+        if (cancelled || seq !== syncSeq) return;
         setAddress(
-          walletInfo.address && walletInfo.network === expectedChain
+          walletInfo.address &&
+            isValidMinaAddress(walletInfo.address) &&
+            walletInfo.network === expectedChain
             ? walletInfo.address
             : undefined
         );
+      });
+    };
+    const handleAccountsChanged = (accounts: unknown) => {
+      if (cancelled) return;
+      const seq = ++syncSeq;
+      if (Array.isArray(accounts)) {
+        const nextAddr =
+          typeof accounts[0] === "string" && isValidMinaAddress(accounts[0])
+            ? accounts[0]
+            : undefined;
+        if (!nextAddr) {
+          setAddress(undefined);
+          return;
+        }
+        void getWalletInfo().then((walletInfo) => {
+          if (cancelled || seq !== syncSeq) return;
+          setAddress(
+            walletInfo.network === expectedChain ? nextAddr : undefined
+          );
+        });
+        return;
       }
-    })();
+      syncWallet();
+    };
+    syncWallet();
+    const mina = getAuroProvider();
+    mina?.on?.("accountsChanged", handleAccountsChanged);
+    mina?.on?.("chainChanged", syncWallet);
     return () => {
       cancelled = true;
+      syncSeq += 1;
+      mina?.removeListener?.("accountsChanged", handleAccountsChanged);
+      mina?.removeListener?.("chainChanged", syncWallet);
     };
   }, [setAddress]);
 
@@ -103,22 +139,41 @@ export default function TokenHeader({ showSearch = true }: TokenHeaderProps) {
       <div className="mx-auto flex max-w-[1440px] items-center justify-between gap-2 px-3 py-3 sm:gap-3 sm:px-6 lg:gap-4 lg:py-4 xl:px-10">
         {/* Brand + optional Devnet indicator */}
         <div className="flex min-w-0 items-center gap-1.5 sm:gap-2">
-          <Link
-            href="/"
-            className="flex min-w-0 items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:gap-2.5"
-          >
-            <Image
-              width={40}
-              height={40}
-              src="/img/minanft.png"
-              alt="MinaNFT logo"
-              className="h-8 w-8 shrink-0 sm:h-10 sm:w-10"
-              priority
-            />
-            <span className="truncate font-display text-base font-bold text-jacarta-700 dark:text-white sm:text-xl">
-              {getSiteName()}
-            </span>
-          </Link>
+          {isCreateRoute ? (
+            <a
+              href="/"
+              className="flex min-w-0 items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:gap-2.5"
+            >
+              <Image
+                width={40}
+                height={40}
+                src="/img/minanft.png"
+                alt="MinaNFT logo"
+                className="h-8 w-8 shrink-0 sm:h-10 sm:w-10"
+                priority
+              />
+              <span className="truncate font-display text-base font-bold text-jacarta-700 dark:text-white sm:text-xl">
+                {getSiteName()}
+              </span>
+            </a>
+          ) : (
+            <Link
+              href="/"
+              className="flex min-w-0 items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:gap-2.5"
+            >
+              <Image
+                width={40}
+                height={40}
+                src="/img/minanft.png"
+                alt="MinaNFT logo"
+                className="h-8 w-8 shrink-0 sm:h-10 sm:w-10"
+                priority
+              />
+              <span className="truncate font-display text-base font-bold text-jacarta-700 dark:text-white sm:text-xl">
+                {getSiteName()}
+              </span>
+            </Link>
+          )}
 
           {isDevnet && (
             <span className="inline-flex shrink-0 items-center rounded-full border border-orange-bright/40 bg-orange/20 px-1.5 py-0.5 text-[11px] font-semibold text-jacarta-700 dark:border-orange/40 dark:bg-orange/15 dark:text-orange sm:px-2 sm:text-xs">
@@ -160,13 +215,23 @@ export default function TokenHeader({ showSearch = true }: TokenHeaderProps) {
         {/* Desktop Actions */}
         <div className="hidden shrink-0 items-center gap-3 lg:flex">
           {address ? (
-            <Link
-              href={`/user/${address}`}
-              className="rounded-full border border-jacarta-100 bg-white px-4 py-2 font-mono text-xs font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:hover:text-accent-light"
-              title={address}
-            >
-              {shortenString(address, 14)}
-            </Link>
+            isCreateRoute ? (
+              <a
+                href={`/user/${address}`}
+                className="rounded-full border border-jacarta-100 bg-white px-4 py-2 font-mono text-xs font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:hover:text-accent-light"
+                title={address}
+              >
+                {shortenString(address, 14)}
+              </a>
+            ) : (
+              <Link
+                href={`/user/${address}`}
+                className="rounded-full border border-jacarta-100 bg-white px-4 py-2 font-mono text-xs font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:hover:text-accent-light"
+                title={address}
+              >
+                {shortenString(address, 14)}
+              </Link>
+            )
           ) : (
             <button
               type="button"
@@ -182,16 +247,29 @@ export default function TokenHeader({ showSearch = true }: TokenHeaderProps) {
         {/* Mobile Actions + Radix Dialog Navigation Drawer */}
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2 lg:hidden">
           {address ? (
-            <Link
-              href={`/user/${address}`}
-              className="rounded-full border border-jacarta-100 bg-white px-2 py-1.5 font-mono text-xs font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:hover:text-accent-light"
-              title={address}
-            >
-              <span className="sm:hidden">{shortenString(address, 8)}</span>
-              <span className="hidden sm:inline">
-                {shortenString(address, 10)}
-              </span>
-            </Link>
+            isCreateRoute ? (
+              <a
+                href={`/user/${address}`}
+                className="rounded-full border border-jacarta-100 bg-white px-2 py-1.5 font-mono text-xs font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:hover:text-accent-light"
+                title={address}
+              >
+                <span className="sm:hidden">{shortenString(address, 8)}</span>
+                <span className="hidden sm:inline">
+                  {shortenString(address, 10)}
+                </span>
+              </a>
+            ) : (
+              <Link
+                href={`/user/${address}`}
+                className="rounded-full border border-jacarta-100 bg-white px-2 py-1.5 font-mono text-xs font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:hover:text-accent-light"
+                title={address}
+              >
+                <span className="sm:hidden">{shortenString(address, 8)}</span>
+                <span className="hidden sm:inline">
+                  {shortenString(address, 10)}
+                </span>
+              </Link>
+            )
           ) : (
             <button
               type="button"
@@ -233,22 +311,41 @@ export default function TokenHeader({ showSearch = true }: TokenHeaderProps) {
                 </DialogPrimitive.Title>
 
                 <div className="flex items-center justify-between">
-                  <Link
-                    href="/"
-                    onClick={closeMobileMenu}
-                    className="flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
-                  >
-                    <Image
-                      width={36}
-                      height={36}
-                      src="/img/minanft.png"
-                      alt="MinaNFT logo"
-                      className="h-9 w-9"
-                    />
-                    <span className="font-display text-lg font-bold text-jacarta-700 dark:text-white">
-                      {getSiteName()}
-                    </span>
-                  </Link>
+                  {isCreateRoute ? (
+                    <a
+                      href="/"
+                      onClick={closeMobileMenu}
+                      className="flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      <Image
+                        width={36}
+                        height={36}
+                        src="/img/minanft.png"
+                        alt="MinaNFT logo"
+                        className="h-9 w-9"
+                      />
+                      <span className="font-display text-lg font-bold text-jacarta-700 dark:text-white">
+                        {getSiteName()}
+                      </span>
+                    </a>
+                  ) : (
+                    <Link
+                      href="/"
+                      onClick={closeMobileMenu}
+                      className="flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      <Image
+                        width={36}
+                        height={36}
+                        src="/img/minanft.png"
+                        alt="MinaNFT logo"
+                        className="h-9 w-9"
+                      />
+                      <span className="font-display text-lg font-bold text-jacarta-700 dark:text-white">
+                        {getSiteName()}
+                      </span>
+                    </Link>
+                  )}
 
                   <DialogPrimitive.Close asChild>
                     <button

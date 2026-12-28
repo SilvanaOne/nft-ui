@@ -2,23 +2,46 @@
 
 import type { NftInfo } from "@silvana-one/api";
 import Link from "next/link";
+import { useContext } from "react";
 import Highlight from "@/components/home/Highlight";
 import { FavoriteButton } from "@/components/ui/favorite-button";
 import { NftImage } from "@/components/ui/nft-image";
+import { AddressContext } from "@/context/address";
 
 export interface NftCardProps {
   item: NftInfo;
   searchQuery?: string;
 }
 
+function formatCardPrice(price: number): string {
+  if (price > 0 && price < 0.0001) {
+    return "< 0.0001";
+  }
+  if (price >= 1_000_000) {
+    return price.toLocaleString("en-US", {
+      notation: "compact",
+      maximumFractionDigits: 2,
+    });
+  }
+  return price.toLocaleString("en-US", {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 4,
+  });
+}
+
 export function NftCard({ item, searchQuery = "" }: NftCardProps) {
+  const { address } = useContext(AddressContext);
   const nftHref = `/nft/${item.collectionAddress}/${item.tokenAddress}`;
   const collectionHref = `/collection/${item.collectionAddress}`;
-  const hasPrice = typeof item.price === "number" && item.price > 0;
+  const hasPrice =
+    typeof item.price === "number" &&
+    Number.isFinite(item.price) &&
+    item.price > 0;
+  const isOwnNft = Boolean(address && item.owner && address === item.owner);
 
   return (
     <article>
-      <div className="flex h-full flex-col rounded-2.5xl border border-jacarta-100 bg-white p-4 transition-colors hover:border-accent/50 dark:border-jacarta-600 dark:bg-jacarta-800 dark:hover:border-accent-light/60">
+      <div className="flex h-full flex-col overflow-hidden rounded-2.5xl border border-jacarta-100 bg-white p-4 transition-colors hover:border-accent/50 dark:border-jacarta-600 dark:bg-jacarta-800 dark:hover:border-accent-light/60">
         <figure className="relative aspect-square w-full overflow-hidden rounded-[0.625rem]">
           <Link
             href={nftHref}
@@ -42,16 +65,19 @@ export function NftCard({ item, searchQuery = "" }: NftCardProps) {
           </div>
         </figure>
 
-        <div className="mt-4 flex items-baseline justify-between gap-2">
+        <div className="mt-4 flex flex-wrap items-baseline justify-between gap-x-2 gap-y-1">
           <Link
             href={nftHref}
-            className="min-w-0 truncate font-display text-base text-jacarta-700 hover:text-accent dark:text-white dark:hover:text-accent-light"
+            className="min-w-0 max-w-full flex-1 basis-24 truncate font-display text-base text-jacarta-700 hover:text-accent dark:text-white dark:hover:text-accent-light"
           >
             <Highlight text={item.name || "Unnamed NFT"} query={searchQuery} />
           </Link>
-          {hasPrice && (
-            <span className="shrink-0 text-sm font-semibold tabular-nums text-jacarta-700 dark:text-jacarta-100">
-              {item.price} MINA
+          {hasPrice && typeof item.price === "number" && (
+            <span
+              title={`${item.price.toLocaleString("en-US", { maximumFractionDigits: 9 })} MINA`}
+              className="max-w-full shrink-0 truncate whitespace-nowrap text-sm font-semibold tabular-nums text-jacarta-700 dark:text-jacarta-100"
+            >
+              {formatCardPrice(item.price)} MINA
             </span>
           )}
         </div>
@@ -67,7 +93,7 @@ export function NftCard({ item, searchQuery = "" }: NftCardProps) {
               query={searchQuery}
             />
           </Link>
-          {hasPrice && (
+          {hasPrice && !isOwnNft && (
             <Link
               href={`${nftHref}?action=buy`}
               className="shrink-0 font-display text-sm font-semibold text-accent hover:underline dark:text-accent-light"

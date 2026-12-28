@@ -100,6 +100,7 @@ export default async function TokenDetailsPage({
           }
         >
           <NFTDetails
+            key={`${collectionAddress}:${nftAddress}`}
             collectionAddress={collectionAddress}
             nftAddress={nftAddress}
             initialNft={nft}

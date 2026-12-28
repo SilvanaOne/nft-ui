@@ -10,6 +10,7 @@ import { buildTransaction, proveTransaction } from "@/lib/api";
 import {
   type ApiRecoveryAction,
   LOST_OUTCOME_WARNING,
+  extractBackendErrorMessage,
   formatAuroError,
 } from "@/lib/api-errors";
 import { getChainId } from "@/lib/chain";
@@ -45,8 +46,10 @@ export async function buildNftTransaction(params: {
   nftOwner?: string;
   updateTimelineItem: UpdateTimelineItemFunction;
   groupId: string;
+  onSigned?: () => void;
 }): Promise<BuildNftTransactionResult> {
-  const { data, sender, nftOwner, updateTimelineItem, groupId } = params;
+  const { data, sender, nftOwner, updateTimelineItem, groupId, onSigned } =
+    params;
   let signedPayload: SignedActionPayload | undefined;
 
   try {
@@ -91,7 +94,7 @@ export async function buildNftTransaction(params: {
       updateTimelineItem({
         groupId,
         update: {
-          lineId: "error",
+          lineId: "txPrepared",
           content: txReply.error,
           status:
             txReply.recoveryAction === "reconfirm_price" ? "warning" : "error",
@@ -210,6 +213,9 @@ export async function buildNftTransaction(params: {
       };
     }
 
+    signedPayload = { tx: payloads, signedData, groupId };
+    onSigned?.();
+
     updateTimelineItem({
       groupId,
       update: {
@@ -223,8 +229,6 @@ export async function buildNftTransaction(params: {
       groupId,
       update: messages.txProved,
     });
-
-    signedPayload = { tx: payloads, signedData, groupId };
 
     let proveReply: Awaited<ReturnType<typeof proveTransaction>>;
     try {
@@ -267,12 +271,10 @@ export async function buildNftTransaction(params: {
         groupId,
         update: {
           lineId: "txProved",
-          content: isUnknownOutcome
-            ? renderUnknownOutcomeNotice({
-                message: proveReply.error,
-                senderAddress: sender,
-              })
-            : proveReply.error,
+          content: renderUnknownOutcomeNotice({
+            message: proveReply.error,
+            senderAddress: sender,
+          }),
           status: isRetryableSameTx || isUnknownOutcome ? "warning" : "error",
         },
       });
@@ -330,8 +332,10 @@ export async function buildNftTransaction(params: {
         retrySignedPayload: signedPayload,
       };
     }
-    const errorMsg =
-      error instanceof Error ? error.message : "Unexpected transaction error.";
+    const errorMsg = extractBackendErrorMessage(
+      error,
+      "Unexpected transaction error."
+    );
     log.error("nft_action_build_exception", { message: errorMsg });
     updateTimelineItem({
       groupId,

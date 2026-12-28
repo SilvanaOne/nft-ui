@@ -12,6 +12,11 @@ export interface AuroNetworkInfo {
 export interface AuroProvider {
   isAuro?: boolean;
   chainInfo?: AuroNetworkInfo;
+  on?: (event: string, listener: (...args: unknown[]) => void) => void;
+  removeListener?: (
+    event: string,
+    listener: (...args: unknown[]) => void
+  ) => void;
   requestAccounts?: () => Promise<string[]>;
   getAccounts?: () => Promise<string[]>;
   requestNetwork?: () => Promise<AuroNetworkInfo>;

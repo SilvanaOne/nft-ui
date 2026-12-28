@@ -1,5 +1,4 @@
 import Image from "next/image";
-import Link from "next/link";
 
 export default function NotFound() {
   return (
@@ -30,12 +29,12 @@ export default function NotFound() {
             The page you are looking for does not exist. It may have been moved
             or removed.
           </p>
-          <Link
+          <a
             href="/"
             className="inline-block rounded-full bg-accent px-8 py-3 text-center font-semibold text-white transition-colors hover:bg-accent-dark focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 dark:focus-visible:ring-offset-jacarta-900"
           >
             Back to Home
-          </Link>
+          </a>
         </div>
       </div>
     </section>

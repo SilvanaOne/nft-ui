@@ -12,6 +12,10 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import type { Trait } from "@/lib/token";
+import {
+  MAX_FIELD_STRING_BYTES,
+  validateFieldByteLength,
+} from "@/lib/validation";
 
 export interface TraitsModalProps {
   open: boolean;
@@ -59,9 +63,16 @@ export function TraitModalForm({
   const [traits, setTraits] = useState<EditableTrait[]>(() =>
     toEditable(initialTraits)
   );
+  const [validationError, setValidationError] = useState<{
+    rowId: string;
+    field: "key" | "value" | "both";
+    message: string;
+  } | null>(null);
+  const errorId = `${baseId}-error`;
 
   useEffect(() => {
     if (open) {
+      setValidationError(null);
       setTraits(
         initialTraits && initialTraits.length > 0
           ? initialTraits.map((t) => {
@@ -81,14 +92,56 @@ export function TraitModalForm({
   }, [open, initialTraits]);
 
   const handleSave = () => {
-    const cleaned = traits
-      .map((t) => ({
-        key: t.key.trim().slice(0, 30),
-        value: t.value.trim().slice(0, 30),
+    const cleaned: Trait[] = [];
+    for (let i = 0; i < traits.length && cleaned.length < MAX_TRAITS; i += 1) {
+      const t = traits[i];
+      if (!t) continue;
+      const trimmedKey = t.key.trim();
+      const trimmedValue = t.value.trim();
+      if (trimmedKey === "" && trimmedValue === "") {
+        continue;
+      }
+      if (trimmedKey === "" || trimmedValue === "") {
+        setValidationError({
+          rowId: t.id,
+          field: trimmedKey === "" ? "key" : "value",
+          message: `Trait ${i + 1} needs both a key and a value.`,
+        });
+        return;
+      }
+      const keyCheck = validateFieldByteLength(
+        trimmedKey,
+        `trait ${i + 1} key`,
+        MAX_FIELD_STRING_BYTES
+      );
+      if (!keyCheck.valid) {
+        setValidationError({
+          rowId: t.id,
+          field: "key",
+          message: keyCheck.error,
+        });
+        return;
+      }
+      const valueCheck = validateFieldByteLength(
+        trimmedValue,
+        `trait ${i + 1} value`,
+        MAX_FIELD_STRING_BYTES
+      );
+      if (!valueCheck.valid) {
+        setValidationError({
+          rowId: t.id,
+          field: "value",
+          message: valueCheck.error,
+        });
+        return;
+      }
+      cleaned.push({
+        key: keyCheck.trimmed,
+        value: valueCheck.trimmed,
         isPrivate: Boolean(t.isPrivate),
-      }))
-      .filter((t) => t.key !== "" && t.value !== "")
-      .slice(0, MAX_TRAITS);
+      });
+    }
+    setValidationError(null);
     onSubmit(cleaned);
     onOpenChange(false);
   };
@@ -99,8 +152,8 @@ export function TraitModalForm({
         <DialogHeader>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>
-            Add custom key/value traits (up to 30 characters each). Mark a trait
-            as private to keep its value off public metadata.
+            Add custom key/value traits (up to 30 UTF-8 bytes each). Mark a
+            trait as private to keep its value off public metadata.
           </DialogDescription>
         </DialogHeader>
 
@@ -124,12 +177,13 @@ export function TraitModalForm({
                 <button
                   type="button"
                   aria-label={`Remove trait row ${index + 1}`}
-                  onClick={() =>
+                  onClick={() => {
+                    setValidationError(null);
                     setTraits((items) => {
                       const next = items.filter((item) => item.id !== trait.id);
                       return next.length > 0 ? next : [makeEmptyRow()];
-                    })
-                  }
+                    });
+                  }}
                   className="inline-flex h-10 w-10 items-center justify-center rounded-lg border border-jacarta-100 bg-jacarta-50 text-jacarta-600 hover:border-red-600 hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200 dark:hover:text-red-300"
                 >
                   <X className="h-4 w-4" aria-hidden="true" />
@@ -142,11 +196,24 @@ export function TraitModalForm({
                   <input
                     id={keyId}
                     type="text"
-                    maxLength={30}
-                    placeholder="Key (max 30 chars)"
+                    maxLength={64}
+                    placeholder="Key (max 30 bytes)"
                     value={trait.key}
+                    aria-invalid={
+                      validationError?.rowId === trait.id &&
+                      (validationError.field === "key" ||
+                        validationError.field === "both")
+                    }
+                    aria-describedby={
+                      validationError?.rowId === trait.id &&
+                      (validationError.field === "key" ||
+                        validationError.field === "both")
+                        ? errorId
+                        : undefined
+                    }
                     onChange={(e) => {
-                      const val = e.target.value.slice(0, 30);
+                      const val = e.target.value;
+                      setValidationError(null);
                       setTraits((items) =>
                         items.map((item) =>
                           item.id === trait.id ? { ...item, key: val } : item
@@ -164,11 +231,24 @@ export function TraitModalForm({
                   <input
                     id={valId}
                     type="text"
-                    maxLength={30}
-                    placeholder="Value (max 30 chars)"
+                    maxLength={64}
+                    placeholder="Value (max 30 bytes)"
                     value={trait.value}
+                    aria-invalid={
+                      validationError?.rowId === trait.id &&
+                      (validationError.field === "value" ||
+                        validationError.field === "both")
+                    }
+                    aria-describedby={
+                      validationError?.rowId === trait.id &&
+                      (validationError.field === "value" ||
+                        validationError.field === "both")
+                        ? errorId
+                        : undefined
+                    }
                     onChange={(e) => {
-                      const val = e.target.value.slice(0, 30);
+                      const val = e.target.value;
+                      setValidationError(null);
                       setTraits((items) =>
                         items.map((item) =>
                           item.id === trait.id ? { ...item, value: val } : item
@@ -227,6 +307,16 @@ export function TraitModalForm({
             )}
           </div>
         </div>
+
+        {validationError && (
+          <p
+            id={errorId}
+            role="alert"
+            className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-medium text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200"
+          >
+            {validationError.message}
+          </p>
+        )}
 
         <DialogFooter className="gap-2">
           <Button variant="secondary" onClick={() => onOpenChange(false)}>

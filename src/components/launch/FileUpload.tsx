@@ -6,6 +6,7 @@ import {
   type DragEvent,
   useEffect,
   useId,
+  useRef,
   useState,
 } from "react";
 import { NftImage } from "@/components/ui/nft-image";
@@ -39,6 +40,16 @@ export function FileUpload({
   const [filePreviewUrl, setFilePreviewUrl] = useState<string | undefined>(
     undefined
   );
+  const validationSeqRef = useRef(0);
+
+  // Clear local validation error whenever parent updates file, url, or controlled error
+  useEffect(() => {
+    const _syncDeps = `${Boolean(file)}|${url ?? ""}|${error ?? ""}`;
+    if (_syncDeps) {
+      validationSeqRef.current += 1;
+      setLocalError(undefined);
+    }
+  }, [file, url, error]);
 
   // Derive and revoke local blob preview strictly from the current File prop
   useEffect(() => {
@@ -55,10 +66,15 @@ export function FileUpload({
 
   const handleSelectedFile = async (selectedFile: File | undefined) => {
     if (!selectedFile) return;
+    const seq = ++validationSeqRef.current;
     const validation = await validateImageFileClient(selectedFile);
+    if (validationSeqRef.current !== seq) return;
     if (!validation.valid) {
-      setLocalError(validation.error);
-      onValidationError?.(validation.error);
+      if (onValidationError) {
+        onValidationError(validation.error);
+      } else {
+        setLocalError(validation.error);
+      }
       return;
     }
     setLocalError(undefined);
@@ -77,8 +93,10 @@ export function FileUpload({
     setDragging(true);
   };
 
-  const handleDragLeave = () => {
-    setDragging(false);
+  const handleDragLeave = (e: DragEvent<HTMLDivElement>) => {
+    if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+      setDragging(false);
+    }
   };
 
   const handleDrop = (e: DragEvent<HTMLDivElement>) => {
@@ -90,6 +108,7 @@ export function FileUpload({
 
   const handleImageChange = (e: ChangeEvent<HTMLInputElement>) => {
     const chosen = e.target.files?.[0];
+    e.target.value = "";
     void handleSelectedFile(chosen);
   };
 
@@ -152,7 +171,7 @@ export function FileUpload({
           <p
             id={errorId}
             role="alert"
-            className="mt-1.5 text-xs font-medium text-red-600 dark:text-red-300"
+            className="mt-1.5 text-xs font-medium text-red-700 dark:text-red-300"
           >
             {displayError}
           </p>

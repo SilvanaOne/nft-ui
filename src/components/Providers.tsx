@@ -3,19 +3,54 @@
 import { Analytics } from "@vercel/analytics/next";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import { usePathname } from "next/navigation";
-import Script from "next/script";
 import type React from "react";
+import { useEffect } from "react";
 import { ToastContainer } from "react-toastify";
 import GoogleAnalytics from "@/components/GoogleAnalytics";
 import TokenHeader from "@/components/headers/TokenHeader";
 import { AddressProvider } from "@/context/address";
 import { TokenDetailsProvider } from "@/context/details";
-import { LaunchTokenProvider } from "@/context/launch";
 import { SearchProvider } from "@/context/search";
 import { ThemeProvider, useTheme } from "@/context/theme";
 import { TransactionStoreProvider } from "@/context/tx-provider";
 
 const ROUTES_WITH_SEARCH = new Set(["/", "/explore"]);
+const CREATE_RELOAD_GUARD_KEY = "minanft:create-script-reload:v1";
+
+let outsideScriptsLoadedInDocument = false;
+
+export function isCreatePath(pathname: string | null | undefined): boolean {
+  return pathname === "/create" || Boolean(pathname?.startsWith("/create/"));
+}
+
+function hasOutsideScriptsInDom(): boolean {
+  if (typeof window === "undefined") return false;
+  const win = window as Window & {
+    va?: unknown;
+    si?: unknown;
+  };
+  if (typeof win.va !== "undefined" || typeof win.si !== "undefined") {
+    return true;
+  }
+  return Boolean(
+    document.querySelector(
+      'script[src*="googletagmanager.com"], script#google-analytics, script[src*="/_vercel/insights"], script[src*="/_vercel/speed-insights"], script[src*="vercel-scripts.com"]'
+    )
+  );
+}
+
+function reloadCreateOnce(): void {
+  try {
+    const prev = window.sessionStorage.getItem(CREATE_RELOAD_GUARD_KEY);
+    if (prev === "1") {
+      return;
+    }
+    window.sessionStorage.setItem(CREATE_RELOAD_GUARD_KEY, "1");
+  } catch {
+    // Ignore storage failures and proceed with reload
+  }
+  window.location.reload();
+}
 
 interface AppShellProps {
   children: React.ReactNode;
@@ -26,8 +61,46 @@ function AppShell({ children, gaMeasurementId }: AppShellProps) {
   const pathname = usePathname();
   const { theme } = useTheme();
   const showSearch = pathname ? ROUTES_WITH_SEARCH.has(pathname) : false;
-  // Exclude third-party support/analytics scripts on /create where private keys & encryption passwords are handled
-  const isSensitiveKeyRoute = Boolean(pathname?.startsWith("/create"));
+  // Exclude third-party analytics scripts on /create where private keys & encryption passwords are handled
+  const isSensitiveKeyRoute = isCreatePath(pathname);
+  // Only suppress render synchronously based on in-document SPA navigation flag to prevent SSR/CSR hydration mismatch
+  const isTaintedCreate = isSensitiveKeyRoute && outsideScriptsLoadedInDocument;
+
+  useEffect(() => {
+    if (!isSensitiveKeyRoute) {
+      outsideScriptsLoadedInDocument = true;
+      try {
+        window.sessionStorage.removeItem(CREATE_RELOAD_GUARD_KEY);
+      } catch {
+        // Ignore storage failures
+      }
+      return;
+    }
+    if (outsideScriptsLoadedInDocument || hasOutsideScriptsInDom()) {
+      reloadCreateOnce();
+    } else {
+      try {
+        window.sessionStorage.removeItem(CREATE_RELOAD_GUARD_KEY);
+      } catch {
+        // Ignore storage failures
+      }
+    }
+  }, [isSensitiveKeyRoute]);
+
+  useEffect(() => {
+    const handlePageShow = () => {
+      if (
+        isCreatePath(window.location.pathname) &&
+        (outsideScriptsLoadedInDocument || hasOutsideScriptsInDom())
+      ) {
+        reloadCreateOnce();
+      }
+    };
+    window.addEventListener("pageshow", handlePageShow);
+    return () => {
+      window.removeEventListener("pageshow", handlePageShow);
+    };
+  }, []);
 
   return (
     <>
@@ -38,7 +111,11 @@ function AppShell({ children, gaMeasurementId }: AppShellProps) {
         Skip to main content
       </a>
       <TokenHeader showSearch={showSearch} />
-      {children}
+      {isTaintedCreate ? (
+        <main id="main-content" className="min-h-screen" />
+      ) : (
+        children
+      )}
       <ToastContainer
         position="top-center"
         autoClose={5000}
@@ -57,14 +134,6 @@ function AppShell({ children, gaMeasurementId }: AppShellProps) {
       {!isSensitiveKeyRoute && (
         <>
           <GoogleAnalytics GA_MEASUREMENT_ID={gaMeasurementId} />
-          <Script
-            id="ze-snippet"
-            src="https://static.zdassets.com/ekr/snippet.js?key=4ea5acb7-4afc-49af-9820-e1576d7580ee"
-            crossOrigin="anonymous"
-            strategy="afterInteractive"
-            data-cfasync="false"
-            referrerPolicy="origin"
-          />
           <Analytics />
           <SpeedInsights />
         </>
@@ -84,15 +153,11 @@ export function Providers({
     <ThemeProvider>
       <SearchProvider>
         <AddressProvider>
-          <LaunchTokenProvider>
-            <TokenDetailsProvider>
-              <TransactionStoreProvider>
-                <AppShell gaMeasurementId={gaMeasurementId}>
-                  {children}
-                </AppShell>
-              </TransactionStoreProvider>
-            </TokenDetailsProvider>
-          </LaunchTokenProvider>
+          <TokenDetailsProvider>
+            <TransactionStoreProvider>
+              <AppShell gaMeasurementId={gaMeasurementId}>{children}</AppShell>
+            </TransactionStoreProvider>
+          </TokenDetailsProvider>
         </AddressProvider>
       </SearchProvider>
     </ThemeProvider>

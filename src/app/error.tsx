@@ -1,7 +1,7 @@
 "use client";
 
-import Link from "next/link";
 import { useEffect } from "react";
+import { isCreatePath } from "@/components/Providers";
 import { Button } from "@/components/ui/button";
 import { log } from "@/lib/log";
 
@@ -13,9 +13,13 @@ export default function AppError({
   reset: () => void;
 }) {
   useEffect(() => {
+    const onCreate =
+      typeof window !== "undefined" && isCreatePath(window.location.pathname);
     log.error("app_error_boundary", {
-      code: error.digest ?? "RENDER_ERROR",
-      message: error.message || "Unexpected application error",
+      code: error?.digest ?? "RENDER_ERROR",
+      message: onCreate
+        ? "Unexpected error on /create"
+        : error?.message || "Unexpected application error",
     });
   }, [error]);
 
@@ -35,12 +39,12 @@ export default function AppError({
         <Button variant="primary" onClick={reset}>
           Try again
         </Button>
-        <Link
+        <a
           href="/"
           className="inline-flex h-10 items-center justify-center rounded-full border border-jacarta-100 bg-white px-5 text-sm font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent focus-visible:ring-offset-2 dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-white dark:hover:border-accent-light dark:focus-visible:ring-offset-jacarta-900"
         >
           Back to Home
-        </Link>
+        </a>
       </div>
     </main>
   );
