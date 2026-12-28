@@ -7,12 +7,10 @@ A push to `devnet` deploys `devnet.minanft.io`, and a push to `mainnet` deploys 
 | Site | [devnet.minanft.io](https://devnet.minanft.io) | [mainnet.minanft.io](https://mainnet.minanft.io) |
 | Branch | `devnet` | `mainnet` |
 | GitHub Environment | `devnet` | `production` |
-| Vercel Project Variable | `VERCEL_PROJECT_ID` | `VERCEL_PROJECT_ID_MAINNET` |
+| Vercel project | `nft-ui-devnet` | `nft-ui-mainnet` |
 | Workflow | [deploy-devnet.yml](../.github/workflows/deploy-devnet.yml) | [deploy-mainnet.yml](../.github/workflows/deploy-mainnet.yml) |
 
 Both workflows run [ci.yml](../.github/workflows/ci.yml) first (`typecheck`, Biome `lint`, unit `tests`, offline `next build`, and `npm audit`), then install the pinned Vercel CLI from [ci/vercel/package.json](../ci/vercel/package.json) with `--ignore-scripts`, authenticate via GitHub OIDC (`vercel/authenticate-cli-action`), and upload the workspace directly to Vercel. Vercel has no access to this repository, and no long-lived Vercel API token is stored on GitHub.
-
-> **Note on `ci-kit`:** This repository currently uses standalone workflows matching `ci-kit` standards (SHA-pinned actions, `ubuntu-24.04`, `ignore-scripts=true`, `min-release-age=7`, `ci/vercel/` lockfile, OIDC deployment). Once `ci-kit` finishes development, `ci/repo.toml`, `ci/kit/*`, `Makefile`, and `security-audit.yml` can be synced in without changing the Vercel OIDC policies below.
 
 ## Releasing to mainnet
 
@@ -31,96 +29,39 @@ Both workflows run [ci.yml](../.github/workflows/ci.yml) first (`typecheck`, Bio
 
 **To undo a release**, open the mainnet project in Vercel and choose **Instant Rollback**. After a rollback, new deployments do not go live automatically until you promote one in Vercel. **Do not roll back the first release deployed by this workflow**, as earlier deployments predate this setup.
 
-## One-time setup
+## Set up once
 
-You need admin rights on `SilvanaOne/nft-ui` and on the Vercel team.
+You need admin rights for this repository and for the Vercel team.
 
-### 1. Uninstall Vercel's GitHub App and revoke OAuth
+### 1. Remove Vercel's GitHub app
+On GitHub, open **Settings → Applications → Installed GitHub Apps**. If Vercel is listed, uninstall it. Sign in to Vercel by email or with a passkey, so that the app does not come back.
 
-On GitHub, open **Settings → Applications → Installed GitHub Apps**. If **Vercel** is listed, choose **Configure → Uninstall**. Also revoke Vercel under **Authorized GitHub Apps** if present.
+### 2. Check your commit address
+Vercel deploys a commit only if its author is a member of the team. Compare `git log -1 --format=%ae` with **Account Settings → Emails** in Vercel.
 
-- Sign in to Vercel using email or a passkey so GitHub OAuth is not re-authorized.
+### 3. The Vercel projects
+The projects `nft-ui-devnet` and `nft-ui-mainnet` are managed as code with Pulumi, outside of this repository. This covers their settings, domains and the rule that lets the workflows sign in. Don't change them by hand on Vercel: the next Pulumi run undoes it.
 
-### 2. Verify your commit email in Vercel
+- **A new environment variable** must be added to the Pulumi configuration before the code that needs it is deployed. [.env.local.example](../.env.local.example) lists all of them.
+- **A changed value** works only after a new deployment.
+- **The sign-in rule** accepts only this repository, only the branch of the site, only the command `deploy`, and only the project of the site. So the workflows need no secrets and no variables on GitHub.
 
-Vercel deploys a commit only if it matches the commit author email to a Vercel team member:
+If you rename a project, change its name after `--project` in the workflow too.
 
-1. Check your commit email: `git log -1 --format=%ae`
-2. In Vercel, open **Account Settings → Emails** and verify that address is listed and confirmed.
+### 4. Protect the branches
+Open **Settings → Rules → Rulesets** and add a ruleset for `devnet` and `mainnet` with **Restrict deletions** and **Block force pushes**. Don't require a status check: GitHub would refuse the push of a merge commit, because it has no check yet. The deployment waits for the checks anyway.
 
-### 3. Configure both Vercel projects and disconnect Git
-
-Select the devnet Vercel project (`devnet.minanft.io`) and the mainnet Vercel project (`mainnet.minanft.io`) under the same Vercel team:
-
-1. In each project, open **Settings → Git → Connected Git Repository → Disconnect**.
-2. Confirm Node.js version `26.x` is selected in **Settings → Build and Deployment → Node.js Version**.
-3. Configure environment variables in each project's **Settings → Environment Variables** (see [.env.local.example](../.env.local.example)):
-   - **Devnet project:** `NEXT_PUBLIC_CHAIN=mina:devnet` plus devnet `MINATOKENS_JWT_KEY`, `NFT_ALGOLIA_PROJECT`, `NFT_ALGOLIA_KEY`, `PINATA_JWT`, `OPENAI_API_KEY`, `RATE_LIMIT_KV_URL`, `LOGTAIL_SOURCE_TOKEN`, `LOGTAIL_URL` (`https://` plus the Better Stack source ingesting host), and optional `NEXT_PUBLIC_BETTER_STACK_LOG_LEVEL`, `OPENAI_IMAGE_MODEL`, `MINATOKENS_API_URL`, `NFT_ALGOLIA_INDEX_SUFFIX`, `NEXT_PUBLIC_GOOGLE_ANALYTICS_ID`.
-   - **Mainnet project:** `NEXT_PUBLIC_CHAIN=mina:mainnet` plus mainnet keys and dedicated Upstash Redis (`RATE_LIMIT_KV_URL`) and Better Stack (`LOGTAIL_SOURCE_TOKEN` and `LOGTAIL_URL`).
-   - Note: `@logtail/next` 0.5.1 sends logs to Better Stack only when **both** `LOGTAIL_SOURCE_TOKEN` and `LOGTAIL_URL` are set; otherwise server logs and `/api/log` events go only to the console.
-
-### 4. Recreate GitHub Environments before pushing deploy workflows
-
-1. Ensure both `devnet` and `mainnet` branches exist on GitHub.
-2. Open **Settings → Environments** in `SilvanaOne/nft-ui` and **first delete any existing environments created by Vercel's app** (such as `Production` or `Preview`). GitHub treats environment names case-insensitively, so creating `production` while `Production` still exists would reuse `Production` and cause the case-sensitive Vercel OIDC `sub` claim below to mismatch.
-3. Create the two fresh lowercase environments:
-   - `devnet` — Deployment branches: selected branches → `devnet`.
-   - `production` — Deployment branches: selected branches → `mainnet` (optionally add required reviewers).
-
-### 5. Add Vercel CLI OIDC Policies (Custom provider)
-
-In **each** Vercel project, open **Settings → Build and Deployment → OIDC Policies → Add** next to **Vercel CLI Policies**.
-
-Choose **Custom provider** (do **not** choose *GitHub Actions*, which prompts to install the Vercel GitHub App).
-
-| Field | Devnet project (`devnet.minanft.io`) | Mainnet project (`mainnet.minanft.io`) |
-|---|---|---|
-| Policy name | `deploy-devnet` | `deploy-mainnet` |
-| Provider | Custom provider | Custom provider |
-| Issuer URL | `https://token.actions.githubusercontent.com` | `https://token.actions.githubusercontent.com` |
-| Claim `aud` | `https://github.com/SilvanaOne` | `https://github.com/SilvanaOne` |
-| Claim `sub` | `repo:SilvanaOne/nft-ui:environment:devnet` | `repo:SilvanaOne/nft-ui:environment:production` |
-| Claim `repository` | `SilvanaOne/nft-ui` | `SilvanaOne/nft-ui` |
-| Claim `ref` | `refs/heads/devnet` | `refs/heads/mainnet` |
-| Commands | `deploy` | `deploy` |
-| Token lifetime | `20 minutes` (or next longer option) | `20 minutes` (or next longer option) |
-
-Because both workflows set `environment:` on the `deploy` job, GitHub emits `repo:<owner>/<repo>:environment:<env>` as `sub` instead of `ref:refs/heads/...`. The values above must match exactly.
-
-### 6. Add GitHub Actions Variables
-
-Open **Settings → Secrets and variables → Actions → Variables** and add:
-
-| Variable | Value | Where to find it in Vercel |
-|---|---|---|
-| `VERCEL_ORG_ID` | `team_...` | Team **Settings → General** |
-| `VERCEL_PROJECT_ID` | `prj_...` | Devnet project **Settings → General** |
-| `VERCEL_PROJECT_ID_MAINNET` | `prj_...` | Mainnet project **Settings → General** |
-
-Add these as **Variables**, not Secrets.
-
-### 7. Protect branches with Repository Rulesets
-
-Open **Settings → Rules → Rulesets** and add a ruleset targeting `mainnet` and `devnet`:
-
-- Restrict deletions.
-- Block force pushes.
-- Do **not** add *Require status checks to pass* (`gate`) to the ruleset: local merges pushed directly to `devnet` or `mainnet` do not yet have a check on the new merge commit, so GitHub would reject the push. Both deploy workflows already gate deployment on `ci` (`needs: [ci]`).
-- Enable **Dependabot alerts** and disable automatic Dependabot pull requests (upgrades follow the 7-day release-age cooldown in `.npmrc`).
-
-### 8. Verify first deployment
-
-1. Check **GitHub → Actions**: both `ci` (`gate`) and `deploy` jobs are green.
-2. Check **Vercel → Deployments**: latest deployment is **Ready** (Production) on the expected domain (`devnet.minanft.io` or `mainnet.minanft.io`).
-3. Check the Vercel build log for `Node …: patched (eMudhra)` (confirming Vercel's Node runtime does not trust the compromised CA).
+### 5. Verify a deployment
+1. On GitHub, open **Actions**: the jobs `ci` and `deploy` are green.
+2. In Vercel, open **Deployments**: the newest one is **Ready** (Production).
+3. The build log shows `Node …: patched (eMudhra)`. This confirms that the Node.js of Vercel does not trust the compromised certificate authority.
 
 ## Troubleshooting
 
 | Symptom | Cause and Fix |
 |---|---|
-| `Failed to exchange OIDC token for Vercel access token` | Verify Issuer URL and all four claims (`aud`, `sub`, `repository`, `ref`) match Step 5, especially `sub` using `:environment:devnet` / `:environment:production` (make sure any old capitalized `Production` environment was deleted in Step 4), and ensure only one policy matches. |
-| `The "team" input must be a canonical Vercel team ID` | `VERCEL_ORG_ID` is missing, stored as a Secret instead of a Variable, or is a slug rather than `team_...`. |
-| `Project not found` / missing `VERCEL_PROJECT_ID` | Confirm `VERCEL_PROJECT_ID` (devnet) and `VERCEL_PROJECT_ID_MAINNET` (mainnet) are saved as GitHub Variables and match the project holding the OIDC policy. |
+| `Failed to exchange OIDC token for Vercel access token` | The sign-in rule in Vercel must fit the repository and the branch. Only one rule may fit. |
+| `Command "vercel deploy" requires confirmation` | The project after `--project` does not exist, or the sign-in rule does not include it. |
 | `Vercel couldn't match the commit author` | Verify commit email in Vercel **Account Settings → Emails** (Step 2) and merge locally rather than via GitHub web merge commits. |
-| Server logs or `/api/log` events are missing in Better Stack | Confirm both `LOGTAIL_SOURCE_TOKEN` and `LOGTAIL_URL` (`https://<ingesting-host>`) are set in Vercel Environment Variables. |
+| Server logs or `/api/log` events are missing in Better Stack | Confirm both `LOGTAIL_SOURCE_TOKEN` and `LOGTAIL_URL` (`https://<ingesting-host>`) are set for the project. |
 | Do not run `vercel` directly from your local working tree | Even with `.vercelignore`, deploy exclusively through GitHub Actions so builds are reproducible and clean. |
