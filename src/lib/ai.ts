@@ -1,155 +1,150 @@
 "use server";
-import OpenAI from "openai";
-import { RateLimiterRedis } from "rate-limiter-flexible";
-import Redis from "ioredis";
+
+import crypto from "node:crypto";
 import { log as logtail } from "@logtail/next";
+import { after } from "next/server";
+import OpenAI from "openai";
 import { getChain } from "./chain";
-const chain = getChain();
-const log = logtail.with({
-  service: "ai",
-  chain,
-});
+import { isBetterStackConfigured } from "./server/http-body";
+import { checkRateLimit } from "./server/rate-limit";
+import { isValidMinaAddress, sanitizeTextInput } from "./validation";
 
-const openai = new OpenAI({ apiKey: process.env.OPENAI_API_KEY ?? "" });
-let rateLimiter: RateLimiterRedis | null = null;
-const RATE_LIMIT_KV_URL = process.env.RATE_LIMIT_KV_URL;
+const DEFAULT_OPENAI_IMAGE_MODEL = "gpt-image-2.6-sunburst";
+const aiLog = logtail.with({ service: "ai-image" });
 
-initializeRedisRateLimiterInternal({
-  name: "ai",
-  points: 15,
-  duration: 60 * 60 * 24, // 1 day
-});
+export interface GenerateImageResult {
+  b64Json?: string;
+  mimeType?: "image/webp";
+  error?: string;
+  rateLimitedLocally?: boolean;
+}
 
 export async function generateImage(params: {
   symbol: string;
   name: string;
   description?: string;
-  address: string;
-}): Promise<{ blob: Blob | undefined; error: string | undefined }> {
-  const { symbol, name, description, address } = params;
-  if (await rateLimit({ key: address })) {
-    log.error("Too many image requests", { ...params, chain });
-    return { blob: undefined, error: "Too many AI image requests" };
+  address?: string;
+}): Promise<GenerateImageResult> {
+  if (!params || typeof params !== "object" || Array.isArray(params)) {
+    return { error: "Invalid image generation parameters." };
   }
+
+  const symbol = sanitizeTextInput(params.symbol, 6);
+  const name = sanitizeTextInput(params.name, 64);
+  const description = sanitizeTextInput(params.description ?? "", 500);
+
+  if (!symbol || symbol.length < 1) {
+    return { error: "Symbol must be between 1 and 6 characters." };
+  }
+  if (!name || name.length < 1) {
+    return { error: "Name must be between 1 and 64 characters." };
+  }
+  if (description === null) {
+    return { error: "Description must be at most 500 characters." };
+  }
+
+  const apiKey = process.env.OPENAI_API_KEY?.trim();
+  if (!apiKey) {
+    return { error: "AI image generation is not configured." };
+  }
+
+  // Consume shared daily & per-IP AI quota only after cheap input & config validation pass
+  const limit = await checkRateLimit("ai:generate");
+  if (!limit.allowed) {
+    return {
+      error:
+        limit.reason === "unavailable"
+          ? "AI image generation is temporarily unavailable. Please try again later."
+          : "AI image generation limit reached. Please wait before trying again.",
+      rateLimitedLocally: true,
+    };
+  }
+
+  const model =
+    process.env.OPENAI_IMAGE_MODEL?.trim() || DEFAULT_OPENAI_IMAGE_MODEL;
+  const safeAddress = isValidMinaAddress(params.address)
+    ? params.address
+    : "anon";
+  const safetyIdentifier = crypto
+    .createHash("sha256")
+    .update(`minanft:${safeAddress}`)
+    .digest("hex");
+
+  const promptParts = [
+    `Create vibrant, distinctive square NFT artwork for "${name}" (symbol: ${symbol}).`,
+    description ? `Theme and details: ${description}.` : "",
+    "Clean composition, rich lighting, centered focal subject, no text watermarks or borders.",
+  ].filter(Boolean);
+
+  const startedAt = performance.now();
   try {
-    const promptCompletion = await openai.chat.completions.create({
-      model: "o4-mini",
-      messages: [
-        {
-          role: "user",
-          content:
-            `You are an great artist and a creator of tokens on Mina protocol that are very popular and engaging. Create a prompt for DALL-E-3 for generation of an image of a token on Mina protocol with symbol ${symbol}, name ${name}` +
-            (description ? `, description: ${description}` : ""),
-        },
-      ],
-      user: address,
-    });
-    const prompt = promptCompletion?.choices[0]?.message?.content;
-    console.log("prompt", prompt);
-
-    if (!prompt) {
-      log.error("No prompt generated", { ...params, chain });
-      return {
-        blob: undefined,
-        error: "ChatGPT error: No DALL-E-3 prompt generated",
-      };
-    }
-
-    const completion = await openai.images.generate({
-      model: "dall-e-3",
-      prompt: prompt,
+    // Stay strictly under Vercel maxDuration=60 and disable automatic paid retries
+    const openai = new OpenAI({ apiKey, timeout: 45_000, maxRetries: 0 });
+    const response = await openai.images.generate({
+      model,
+      prompt: promptParts.join(" "),
       size: "1024x1024",
-      user: address,
+      output_format: "webp",
+      quality: "medium",
+      safety_identifier: safetyIdentifier,
     });
 
-    const url = completion?.data?.[0]?.url;
-    if (!url) {
-      log.error("No image generated", { ...params, prompt, chain });
-      return { blob: undefined, error: "ChatGPT error: No image generated" };
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    const b64Json = response.data?.[0]?.b64_json;
+
+    let chain: string = "unknown";
+    try {
+      chain = getChain();
+    } catch {
+      chain = "unknown";
     }
-    log.info("Image generated", { ...params, prompt, chain, url });
-    const res = await fetch(url, {
-      method: "GET",
-    });
 
-    if (!res.ok) {
-      log.error("Cannot download ai image", { ...params, prompt, chain, url });
+    if (isBetterStackConfigured()) {
+      aiLog.info("ai_image_generated", {
+        chain,
+        model,
+        quality: "medium",
+        elapsedMs,
+        inputTokens: response.usage?.input_tokens ?? 0,
+        outputTokens: response.usage?.output_tokens ?? 0,
+        totalTokens: response.usage?.total_tokens ?? 0,
+      });
+      after(async () => {
+        await aiLog.flush().catch(() => {});
+      });
+    }
+
+    if (!b64Json) {
       return {
-        blob: undefined,
-        error: "ChatGPT error: Cannot download AI image",
+        error: "Image generation completed without returning image data.",
       };
     }
 
-    const blob = await res.blob();
-    return { blob, error: undefined };
-  } catch (error: any) {
-    log.error("Error generating image", {
-      ...params,
-      chain,
-      error: error?.message || error,
-    });
-    return { blob: undefined, error: "Error generating image" };
-  }
-}
-
-function initializeRedisRateLimiterInternal(params: {
-  name: string;
-  points: number;
-  duration: number;
-}) {
-  const { name, points, duration } = params;
-  if (!RATE_LIMIT_KV_URL) {
-    log.error("RATE_LIMIT_KV_URL not set");
-    return;
-  }
-
-  const redisClient = new Redis(RATE_LIMIT_KV_URL, {
-    enableOfflineQueue: true,
-    reconnectOnError: function (err) {
-      log.error("Redis reconnectOnError:", { name, err });
-      return true;
-    },
-    retryStrategy: function (times) {
-      const delay = Math.min(times * 50, 2000);
-      log.info(`Redis retry attempt ${times} after ${delay}ms`);
-      return delay;
-    },
-  });
-
-  redisClient.on("error", (error) => {
-    log.error("Redis error:", { name, error });
-  });
-
-  redisClient.on("connect", () => {
-    log.info(`Redis connected for rate limiter: ${name}`);
-  });
-
-  rateLimiter = new RateLimiterRedis({
-    storeClient: redisClient,
-    points,
-    duration,
-    keyPrefix: "rate-limit-" + name,
-    inMemoryBlockOnConsumed: points + 10,
-    inMemoryBlockDuration: 120,
-  });
-}
-
-async function rateLimit(params: { key: string }): Promise<boolean> {
-  const { key } = params;
-  if (!RATE_LIMIT_KV_URL) {
-    log.error("rateLimit: RATE_LIMIT_KV_URL not set");
-    return true;
-  }
-  try {
-    if (!rateLimiter) {
-      log.error(`Rate limiter not initialized`);
-      return false;
+    return {
+      b64Json,
+      mimeType: "image/webp",
+    };
+  } catch (error: unknown) {
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    const status =
+      error && typeof error === "object" && "status" in error
+        ? Number((error as { status?: unknown }).status)
+        : undefined;
+    if (isBetterStackConfigured()) {
+      aiLog.error("ai_image_failed", {
+        model,
+        elapsedMs,
+        status: Number.isFinite(status) ? status : 0,
+      });
+      after(async () => {
+        await aiLog.flush().catch(() => {});
+      });
     }
-
-    await rateLimiter.consume(key);
-    return false;
-  } catch (error) {
-    log.error("Rate limiter error:", { params, error });
-    return true;
+    return {
+      error:
+        status === 400
+          ? "Image prompt was rejected. Adjust the name or description and try again."
+          : "Could not generate an AI image right now. Please try again later.",
+    };
   }
 }

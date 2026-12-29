@@ -1,393 +1,948 @@
 "use client";
+
+import type { CmsnftData, CollectionInfo } from "@silvana-one/api";
+import { Copy, LockOpen, Plus, Sparkles } from "lucide-react";
 import Image from "next/image";
-import { FileUpload } from "./FileUpload";
-import React, { useEffect, useState, useContext } from "react";
+import { useContext, useEffect, useId, useRef, useState } from "react";
 import { toast } from "react-toastify";
-import { AddressContext } from "@/context/address";
-import { getWalletInfo, connectWallet } from "@/lib/wallet";
-import { checkAddress } from "@/lib/address";
-import { shortenString } from "@/lib/short";
-import {
-  LaunchCollectionData,
-  Trait,
-  Permissions,
-  CollectionPermissions,
-  NftPermissions,
-} from "@/lib/token";
-import { checkAvailability, unavailableCountry } from "@/lib/availability";
+import { DecryptKeysDialog } from "@/components/launch/DecryptKeysDialog";
+import { PermissionsModal } from "@/components/modals/PermissionsModal";
 import { TraitsModal } from "@/components/modals/TraitsModal";
-import { log } from "@/lib/log";
+import { Button } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
+import { AddressContext } from "@/context/address";
 import { generateImage } from "@/lib/ai";
+import { readNft, storeNft } from "@/lib/api";
 import {
-  randomName,
-  randomText,
+  extractBackendErrorMessage,
+  formatAuroError,
+} from "@/lib/api-errors";
+import { getChainId } from "@/lib/chain";
+import {
+  CMS_READ_SIGNATURE_TTL_MS,
+  type CachedCmsReadSignature,
+  buildCmsReadMessage,
+  cmsStoreNFT,
+  isCmsReadSignatureValidFor,
+  serializeCmsReadSignature,
+} from "@/lib/cms";
+import { ensureIpfsImageUrl } from "@/lib/ipfs-client";
+import { log } from "@/lib/log";
+import {
   randomBanner,
   randomImage,
+  randomName,
+  randomText,
 } from "@/lib/random";
-import { PermissionsModal } from "../modals/PermissionsModal";
-import { CollectionInfo, CmsnftData } from "@silvana-one/api";
 import { algoliaGetCollectionList } from "@/lib/search";
-import { cmsStoreNFT } from "@/lib/cms";
-import { pinImage } from "@/lib/ipfs";
-import { readFileAsync } from "./lib/launch";
-import { storeNft, readNft } from "@/lib/api";
+import { shortenString } from "@/lib/short";
 import { sleep } from "@/lib/sleep";
-const DEBUG = process.env.NEXT_PUBLIC_DEBUG === "true";
+import {
+  CollectionPermissions,
+  type LaunchCollectionData,
+  NftPermissions,
+  type Permissions,
+  type Trait,
+} from "@/lib/token";
+import {
+  MAX_FIELD_STRING_BYTES,
+  MAX_SYMBOL_BYTES,
+  isValidMinaAddress,
+  utf8ByteLength,
+  validateFieldByteLength,
+} from "@/lib/validation";
+import { connectWallet, getAuroProvider, getWalletInfo } from "@/lib/wallet";
+import { FileUpload } from "./FileUpload";
 
 export interface CmsSignature {
   data: string;
-  field: string;
-  scalar: string;
+  field?: string;
+  scalar?: string;
   expiry: number;
-  publicKey: string;
+  publicKey?: string;
+}
+
+interface SavedDraftEntry {
+  id: string;
+  nft: CmsnftData;
 }
 
 export function LaunchForm({
+  initialData,
   onLaunch,
 }: {
+  initialData?: LaunchCollectionData | null;
   onLaunch: (data: LaunchCollectionData) => void;
 }) {
-  const [image, setImage] = useState<File | undefined>(undefined);
-  const [imageURL, setImageURL] = useState<string | undefined>(undefined);
-  const [banner, setBanner] = useState<File | undefined>(undefined);
-  const [bannerURL, setBannerURL] = useState<string | undefined>(undefined);
-  const [name, setName] = useState<string | undefined>(undefined);
-  const [symbol, setSymbol] = useState<string>("NFT");
-  const [description, setDescription] = useState<string | undefined>(undefined);
-  const [mintType, setMintType] = useState<"collection" | "nft">("collection");
-  const [traits, setTraits] = useState<Trait[]>([]);
-  const [traitsText, setTraitsText] = useState<string>("No traits");
+  const baseId = useId();
+  const collectionSelectId = `${baseId}-collection`;
+  const savedNftSelectId = `${baseId}-saved-nft`;
+  const nameInputId = `${baseId}-name`;
+  const descriptionInputId = `${baseId}-description`;
+  const symbolInputId = `${baseId}-symbol`;
+
+  const [image, setImage] = useState<File | undefined>(initialData?.image);
+  const [imageURL, setImageURL] = useState<string | undefined>(
+    initialData?.imageURL
+  );
+  const [banner, setBanner] = useState<File | undefined>(initialData?.banner);
+  const [bannerURL, setBannerURL] = useState<string | undefined>(
+    initialData?.bannerURL
+  );
+  const [name, setName] = useState<string>(initialData?.name ?? "");
+  const [symbol, setSymbol] = useState<string>(initialData?.symbol ?? "NFT");
+  const [description, setDescription] = useState<string>(
+    initialData?.description ?? ""
+  );
+  const [mintType, setMintType] = useState<"collection" | "nft">(
+    initialData?.mintType ?? "collection"
+  );
+  const [traits, setTraits] = useState<Trait[]>(initialData?.traits ?? []);
   const [permissions, setPermissions] = useState<Permissions | undefined>(
-    undefined
+    initialData?.nftPermissions || initialData?.collectionPermissions
+      ? {
+          nft: initialData.nftPermissions ?? new NftPermissions(),
+          collection:
+            initialData.collectionPermissions ?? new CollectionPermissions(),
+        }
+      : undefined
   );
-  const [permissionsText, setPermissionsText] = useState<string>("Standard");
-  const [adminAddress, setAdminAddress] = useState<string | undefined>(
-    undefined
+  const [adminAddress, setAdminAddress] = useState<string>(
+    initialData?.adminAddress ?? ""
   );
-  const [buttonDisabled, setButtonDisabled] = useState<boolean>(true);
-  const [addressValid, setAddressValid] = useState<boolean>(false);
-  const [imageGenerating, setImageGenerating] = useState<boolean>(false);
-  const [imageError, setImageError] = useState<string | undefined>(undefined);
   const [collections, setCollections] = useState<CollectionInfo[]>([]);
-  const [collectionAddress, setCollectionAddress] = useState<
-    string | undefined
-  >(undefined);
-  const [nftData, setNftData] = useState<CmsnftData[]>([]);
+  const [collectionsError, setCollectionsError] = useState<string | undefined>(
+    undefined
+  );
+  const [collectionsTruncated, setCollectionsTruncated] = useState(false);
+  const [collectionAddress, setCollectionAddress] = useState<string>(
+    initialData?.collectionAddress ?? ""
+  );
+  const initialCollectionRef = useRef<{
+    adminAddress: string;
+    collectionAddress: string;
+  } | null>(
+    initialData?.collectionAddress && initialData?.adminAddress
+      ? {
+          adminAddress: initialData.adminAddress,
+          collectionAddress: initialData.collectionAddress,
+        }
+      : null
+  );
+  const [nftData, setNftData] = useState<SavedDraftEntry[]>([]);
+  const [draftsLoaded, setDraftsLoaded] = useState(false);
+  const [loadingDrafts, setLoadingDrafts] = useState(false);
+  const [draftsError, setDraftsError] = useState<string | undefined>(undefined);
+  const [draftsExpired, setDraftsExpired] = useState(false);
+  const [selectedDraftId, setSelectedDraftId] = useState<string>("");
+  const nextDraftKeyRef = useRef(1);
+
+  const toDraftEntries = (list: CmsnftData[]): SavedDraftEntry[] =>
+    list.map((nft) => {
+      const id = `draft-${nextDraftKeyRef.current}`;
+      nextDraftKeyRef.current += 1;
+      return { id, nft };
+    });
+
+  const [traitsOpen, setTraitsOpen] = useState(false);
+  const [permissionsOpen, setPermissionsOpen] = useState(false);
+  const [decryptOpen, setDecryptOpen] = useState(false);
+
+  const [imageGenerating, setImageGenerating] = useState(false);
+  const [imageError, setImageError] = useState<string | undefined>(undefined);
+  const [bannerError, setBannerError] = useState<string | undefined>(undefined);
+  const [formErrors, setFormErrors] = useState<{
+    name?: string;
+    symbol?: string;
+    traits?: string;
+    wallet?: string;
+    collection?: string;
+    general?: string;
+  }>({});
+  const [savingDraft, setSavingDraft] = useState(false);
+  const isMountedRef = useRef(true);
+  const imageSelectionGenRef = useRef(0);
+  const aiRequestSeqRef = useRef(0);
+  // A6: Keep draft-read signature strictly in page memory, scoped to (account, collectionAddress)
+  const cachedDraftSigRef = useRef<CachedCmsReadSignature | null>(null);
+  const draftReadEpochRef = useRef(0);
+  const prevDraftScopeRef = useRef<string>("");
+
   const { address, setAddress } = useContext(AddressContext);
 
-  const selectCollection = (collection: string) => {
-    if (DEBUG) console.log("selectCollection", collection);
-    setCollectionAddress(collection);
+  const addressValid = isValidMinaAddress(adminAddress);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    setAdminAddress(address ?? "");
+  }, [address]);
+
+  useEffect(() => {
+    let active = true;
+    const expectedChain = getChainId();
+    void getWalletInfo().then((info) => {
+      if (!active) return;
+      if (info.address && info.network === expectedChain) {
+        setAdminAddress(info.address);
+        setAddress(info.address);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [setAddress]);
+
+  useEffect(() => {
+    let active = true;
+    async function loadCollections() {
+      setCollections([]);
+      setCollectionsError(undefined);
+      setCollectionsTruncated(false);
+      setCollectionAddress("");
+      if (!address) {
+        return;
+      }
+      const res = await algoliaGetCollectionList({ creator: address });
+      if (!active) return;
+      if (res.ok) {
+        const sorted = [...res.collections].sort(
+          (a, b) => (b.updated ?? 0) - (a.updated ?? 0)
+        );
+        const preferred =
+          initialCollectionRef.current?.adminAddress === address
+            ? initialCollectionRef.current.collectionAddress
+            : undefined;
+        initialCollectionRef.current = null;
+        setCollections(sorted);
+        setCollectionsTruncated(Boolean(res.truncated));
+        setCollectionAddress(
+          preferred && sorted.some((c) => c.collectionAddress === preferred)
+            ? preferred
+            : (sorted[0]?.collectionAddress ?? "")
+        );
+      } else {
+        setCollections([]);
+        setCollectionsTruncated(false);
+        setCollectionAddress("");
+        setCollectionsError(
+          res.error || "Could not load your collections. Please try again."
+        );
+      }
+    }
+    void loadCollections();
+    return () => {
+      active = false;
+    };
+  }, [address]);
+
+  // A6: Clear saved drafts, in-memory read signature, and selection immediately whenever account or collection changes
+  useEffect(() => {
+    const scope = `${address ?? ""}:${collectionAddress}`;
+    if (prevDraftScopeRef.current === scope) return;
+    prevDraftScopeRef.current = scope;
+    draftReadEpochRef.current += 1;
+    cachedDraftSigRef.current = null;
+    setNftData([]);
+    setDraftsLoaded(false);
+    setLoadingDrafts(false);
+    setDraftsError(undefined);
+    setDraftsExpired(false);
+    setSelectedDraftId("");
+  }, [address, collectionAddress]);
+
+  const traitsSummary =
+    traits.length === 0
+      ? "No traits"
+      : traits
+          .map((trait) => `${trait.key}: ${trait.value}`)
+          .join(", ")
+          .slice(0, 40);
+
+  const permissionsSummary =
+    permissions &&
+    (!permissions.nft.isDefault() || !permissions.collection.isDefault())
+      ? "Custom"
+      : "Standard";
+
+  const handleSelectImageFile = (nextFile: File | undefined) => {
+    imageSelectionGenRef.current += 1;
+    setImage(nextFile);
   };
 
   const restoreSavedNFT = (nft: CmsnftData) => {
-    console.log("restoreSavedNFT", nft);
-    if (!nft) return;
-
-    setName(nft.name);
-    setDescription(nft.description);
+    imageSelectionGenRef.current += 1;
+    setName(nft.name ?? "");
+    setDescription(nft.description ?? "");
+    setImage(undefined);
     setImageURL(nft.imageURL);
+    setImageError(undefined);
 
-    // Set traits if available
     if (nft.traits && nft.traits.length > 0) {
       setTraits(
         nft.traits.map((trait) => ({
           key: trait.key,
-          value: trait.value as string,
+          value: String(trait.value ?? ""),
+          isPrivate: Boolean(trait.isPrivate),
         }))
       );
-      setTraitsText(`${nft.traits.length} traits`);
     } else {
       setTraits([]);
-      setTraitsText("No traits");
     }
 
-    // Set permissions if available
-    if (nft.nftData && permissions) {
+    if (nft.nftData) {
       setPermissions({
-        nft: new NftPermissions({
-          ...nft.nftData,
-        }),
-        collection: permissions?.collection,
+        nft: new NftPermissions({ ...nft.nftData }),
+        collection: permissions?.collection ?? new CollectionPermissions(),
       });
-      setPermissionsText("Custom");
     } else {
       setPermissions(undefined);
-      setPermissionsText("Standard");
     }
-
-    if (DEBUG) console.log("Restored NFT data:", nft.name);
   };
 
-  useEffect(() => {
-    async function getNftData() {
-      if (!collectionAddress) {
-        setNftData([]);
+  const handleShowSavedDrafts = async (forceResign = false) => {
+    if (!isValidMinaAddress(collectionAddress) || loadingDrafts) return;
+
+    const myEpoch = ++draftReadEpochRef.current;
+    const targetCollection = collectionAddress;
+    setLoadingDrafts(true);
+    setDraftsError(undefined);
+
+    try {
+      const expectedChain = getChainId();
+      let walletInfo = await getWalletInfo();
+      if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
         return;
       }
-      const nftData = await readNft({
-        collectionAddress: collectionAddress,
-      });
-      if (nftData.success) {
-        setNftData(nftData.nfts);
-      } else {
-        log.error("LaunchForm: failed to read NFT data", {
-          adminAddress,
-          error: nftData.error,
-        });
-        setNftData([]);
+      if (!walletInfo.address || walletInfo.network !== expectedChain) {
+        const connectRes = await connectWallet();
+        if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
+          return;
+        }
+        if (!connectRes.success) {
+          setDraftsError(
+            connectRes.error ??
+              `Switch Auro Wallet to ${expectedChain} to view saved drafts.`
+          );
+          return;
+        }
+        walletInfo = await getWalletInfo();
+        if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
+          return;
+        }
       }
-    }
-    getNftData();
-  }, [collectionAddress]);
+      if (!walletInfo.address || walletInfo.network !== expectedChain) {
+        setDraftsError(
+          `Switch Auro Wallet to ${expectedChain} to view saved drafts.`
+        );
+        return;
+      }
 
-  async function addressChanged(address: string | undefined) {
-    if (address) {
-      setAdminAddress(address);
-      if (DEBUG)
-        console.log("adminAddress updated from address change:", address);
-    }
-    setAddressValid(address ? await checkAddress(address) : false);
-  }
-
-  async function generateImageWithAI() {
-    if (!symbol || !name || !address) {
-      return;
-    }
-    setImageGenerating(true);
-    const { blob, error } = await generateImage({
-      symbol,
-      name,
-      description,
-      address,
-    });
-    if (DEBUG) console.log("image", image);
-    if (blob) {
-      const file = new File([blob], symbol + ".png", { type: blob.type });
-      if (file) {
-        const url = URL.createObjectURL(file);
-        setImage(file);
-        setImageURL(url);
-      } else setImageError(error ?? "AI error ERR_AI_1");
-    } else {
-      log.error("No image generated", { symbol, name, description, address });
-      setImageError(error ?? "AI error ERR_AI_2");
-    }
-    setImageGenerating(false);
-  }
-
-  useEffect(() => {
-    addressChanged(address);
-  }, [address]);
-
-  useEffect(() => {
-    async function getCollections() {
+      const targetAccount = walletInfo.address;
+      if (address && targetAccount !== address) {
+        // M1: Wallet account switched before AddressContext updated -> clear previous account's drafts & abort
+        cachedDraftSigRef.current = null;
+        setNftData([]);
+        setDraftsLoaded(false);
+        setDraftsExpired(false);
+        setSelectedDraftId("");
+        setAdminAddress(targetAccount);
+        setAddress(targetAccount);
+        setDraftsError(
+          "Your Auro Wallet account changed. Select a collection and click Show my saved drafts again."
+        );
+        return;
+      }
       if (!address) {
-        setCollections([]);
+        prevDraftScopeRef.current = `${targetAccount}:${targetCollection}`;
+        cachedDraftSigRef.current = null;
+        setAdminAddress(targetAccount);
+        setAddress(targetAccount);
+      }
+
+      const mina = getAuroProvider();
+      if (!mina?.signMessage) {
+        setDraftsError("Auro Wallet is required to sign and view saved drafts.");
         return;
       }
-      const collections = (
-        await algoliaGetCollectionList({
-          creator: address,
-        })
-      ).sort((a, b) => b.updated - a.updated);
-      setCollections(collections);
-      if (collections.length > 0) {
-        setCollectionAddress(collections[0].collectionAddress);
+
+      let signature: string;
+      let usedCachedSig = false;
+      const cached = cachedDraftSigRef.current;
+      if (
+        !forceResign &&
+        isCmsReadSignatureValidFor(cached, targetAccount, targetCollection)
+      ) {
+        signature = cached.signature;
+        usedCachedSig = true;
+      } else {
+        const hadExpiredCache = Boolean(
+          cached &&
+            cached.account === targetAccount &&
+            cached.collectionAddress === targetCollection
+        );
+        if (hadExpiredCache) {
+          cachedDraftSigRef.current = null;
+          setDraftsExpired(true);
+        }
+
+        const expiry = Date.now() + CMS_READ_SIGNATURE_TTL_MS;
+        const message = buildCmsReadMessage({
+          collectionAddress: targetCollection,
+          expiry,
+        });
+
+        let signed:
+          | {
+              publicKey?: string;
+              signature?: { field?: string; scalar?: string };
+              code?: unknown;
+              message?: unknown;
+            }
+          | undefined;
+        try {
+          signed = await mina.signMessage({ message });
+        } catch (err: unknown) {
+          if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
+            return;
+          }
+          const code =
+            err && typeof err === "object" && "code" in err
+              ? Number((err as { code?: unknown }).code)
+              : undefined;
+          const rawMsg =
+            err && typeof err === "object" && "message" in err
+              ? String((err as { message?: unknown }).message ?? "")
+              : "";
+          setDraftsError(
+            code === 1002 || /user\s+reject|cancel/i.test(rawMsg)
+              ? "You cancelled signing the draft access request in Auro Wallet."
+              : formatAuroError(err)
+          );
+          return;
+        }
+
+        if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
+          return;
+        }
+
+        const sigField =
+          signed && typeof signed === "object"
+            ? signed.signature?.field
+            : undefined;
+        const sigScalar =
+          signed && typeof signed === "object"
+            ? signed.signature?.scalar
+            : undefined;
+        if (
+          typeof sigField !== "string" ||
+          sigField.trim().length === 0 ||
+          typeof sigScalar !== "string" ||
+          sigScalar.trim().length === 0
+        ) {
+          const code =
+            signed && typeof signed === "object" && "code" in signed
+              ? Number(signed.code)
+              : undefined;
+          const rawMsg =
+            signed && typeof signed === "object" && "message" in signed
+              ? String(signed.message ?? "")
+              : "";
+          setDraftsError(
+            code === 1002 || /user\s+reject|cancel/i.test(rawMsg)
+              ? "You cancelled signing the draft access request in Auro Wallet."
+              : formatAuroError(signed ?? "Incomplete signature returned by Auro Wallet.")
+          );
+          return;
+        }
+
+        if (
+          signed?.publicKey !== undefined &&
+          signed.publicKey !== targetAccount
+        ) {
+          setDraftsError(
+            "Auro Wallet signed with a different account than the connected address. Please try again."
+          );
+          return;
+        }
+
+        signature = serializeCmsReadSignature({
+          message,
+          expiry,
+          publicKey: targetAccount,
+          field: sigField,
+          scalar: sigScalar,
+        });
+
+        cachedDraftSigRef.current = {
+          account: targetAccount,
+          collectionAddress: targetCollection,
+          expiry,
+          signature,
+        };
+      }
+
+      const res = await readNft({
+        collectionAddress: targetCollection,
+        signature,
+      });
+
+      if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
+        return;
+      }
+
+      if (res.success) {
+        setNftData(toDraftEntries(res.nfts));
+        setDraftsLoaded(true);
+        setDraftsExpired(false);
+        setDraftsError(undefined);
+        setSelectedDraftId("");
+      } else {
+        const isExpiredOrAuthError =
+          /expired|signature|401|unauthorized/i.test(res.error);
+        if (isExpiredOrAuthError) {
+          cachedDraftSigRef.current = null;
+          setDraftsExpired(true);
+          setDraftsError(
+            usedCachedSig || /expired/i.test(res.error)
+              ? "Your signature to view saved drafts has expired. Please sign again to load your drafts."
+              : res.error
+          );
+        } else {
+          setDraftsError(res.error);
+        }
+      }
+    } catch (error: unknown) {
+      if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
+        return;
+      }
+      setDraftsError(
+        extractBackendErrorMessage(
+          error,
+          "Could not load saved drafts right now."
+        )
+      );
+    } finally {
+      if (isMountedRef.current && draftReadEpochRef.current === myEpoch) {
+        setLoadingDrafts(false);
       }
     }
-    getCollections();
-  }, [address]);
+  };
 
-  useEffect(() => {
-    if (traits.length === 0) {
-      setTraitsText("No traits");
+  const handleConnectWallet = async () => {
+    const connected = await connectWallet();
+    if (connected.success && connected.address) {
+      setAdminAddress(connected.address);
+      setAddress(connected.address);
+      setFormErrors((prev) => ({ ...prev, wallet: undefined }));
+    } else if (connected.error) {
+      setFormErrors((prev) => ({ ...prev, wallet: connected.error }));
+    }
+  };
+
+  const handleGenerateImageWithAI = async () => {
+    if (!symbol.trim() || !name.trim()) {
+      setImageError("Enter a name and symbol before generating an image.");
       return;
     }
-    setTraitsText(
-      traits
-        .map((trait) => `${trait.key}: ${trait.value}`)
-        .join(", ")
-        .slice(0, 30)
-    );
-  }, [traits]);
+    const aiSeq = ++aiRequestSeqRef.current;
+    const genSeq = ++imageSelectionGenRef.current;
+    setImageGenerating(true);
+    setImageError(undefined);
+    try {
+      const result = await generateImage({
+        symbol: symbol.trim(),
+        name: name.trim(),
+        description: description.trim(),
+        address: addressValid ? adminAddress : undefined,
+      });
 
-  useEffect(() => {
-    if (
-      permissions &&
-      (!permissions.nft.isDefault() || !permissions.collection.isDefault())
-    ) {
-      setPermissionsText("Custom");
-    } else {
-      setPermissionsText("Standard");
+      if (!isMountedRef.current || imageSelectionGenRef.current !== genSeq) {
+        return;
+      }
+
+      if (!result.b64Json) {
+        setImageError(result.error ?? "Could not generate an AI image.");
+        return;
+      }
+
+      const binary = atob(result.b64Json);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const file = new File([bytes], `${symbol.trim() || "ai-nft"}.webp`, {
+        type: "image/webp",
+      });
+
+      setImage(file);
+      setImageURL(undefined);
+    } catch {
+      if (isMountedRef.current && imageSelectionGenRef.current === genSeq) {
+        setImageError("Could not generate an AI image right now.");
+      }
+    } finally {
+      if (isMountedRef.current && aiRequestSeqRef.current === aiSeq) {
+        setImageGenerating(false);
+      }
     }
-  }, [permissions]);
+  };
 
-  useEffect(() => {
-    setButtonDisabled(
-      addressValid && (!name || (!symbol && mintType === "collection"))
-    );
-  }, [addressValid, name, symbol]);
-
-  async function getAddress(): Promise<string | undefined> {
-    let userAddress = address;
-
-    userAddress = (await getWalletInfo()).address;
-
-    if (adminAddress !== userAddress) {
-      setAdminAddress(userAddress);
-      if (DEBUG) console.log("adminAddress", userAddress);
-    }
-    if (address !== userAddress) {
-      setAddress(userAddress);
-      if (DEBUG) console.log("address", userAddress);
-    }
-    setAddressValid(userAddress ? await checkAddress(userAddress) : false);
-    return userAddress;
-  }
-
-  useEffect(() => {
-    getAddress();
-  }, []);
-
-  const generateRandomData = () => {
+  const handleGenerateRandomData = () => {
+    imageSelectionGenRef.current += 1;
     setName(randomName());
     setSymbol("NFT");
     setDescription(randomText());
+    setImage(undefined);
     setImageURL(randomImage());
     if (mintType === "collection") {
+      setBanner(undefined);
       setBannerURL(randomBanner());
     }
+    setFormErrors({});
+    setImageError(undefined);
+    setBannerError(undefined);
   };
 
-  const launchToken = async (params: { storeInCMS: boolean }) => {
-    const { storeInCMS } = params;
-    if (!adminAddress) {
-      await getAddress();
-      return;
+  const validateBeforeSubmit = (): boolean => {
+    const nextErrors: typeof formErrors = {};
+    if (!addressValid) {
+      nextErrors.wallet = "Connect a valid Mina wallet address first.";
     }
-    if (!name) {
-      log.error("LaunchForm: no name", { adminAddress });
-      return;
-    }
-    if (mintType === "nft" && !collectionAddress) {
-      log.error("LaunchForm: no collection address", { adminAddress });
-      return;
-    }
-    if ((await checkAvailability()) !== null) {
-      log.info("LaunchForm: not available", { adminAddress });
-      window.location.href = "/not-available";
-      return;
-    }
-
-    log.info("LaunchForm: launching NFT", {
-      adminAddress,
-      symbol,
+    const nameCheck = validateFieldByteLength(
       name,
-      storeInCMS,
-      mintType,
-      collectionAddress,
-    });
-    if (!symbol) {
-      log.error("LaunchForm: no symbol", { adminAddress });
+      mintType === "collection" ? "collection name" : "name",
+      MAX_FIELD_STRING_BYTES
+    );
+    if (!nameCheck.valid) {
+      nextErrors.name = nameCheck.error;
+    }
+    if (mintType === "collection") {
+      const symbolCheck = validateFieldByteLength(
+        symbol,
+        "symbol",
+        MAX_SYMBOL_BYTES
+      );
+      if (!symbolCheck.valid) {
+        nextErrors.symbol = symbolCheck.error;
+      }
+    }
+    for (const trait of traits) {
+      const shortKey = Array.from(trait.key.trim()).slice(0, 12).join("");
+      const keyCheck = validateFieldByteLength(
+        trait.key,
+        `trait key "${shortKey}"`,
+        MAX_FIELD_STRING_BYTES
+      );
+      if (!keyCheck.valid) {
+        nextErrors.traits = keyCheck.error;
+        break;
+      }
+      const valCheck = validateFieldByteLength(
+        trait.value,
+        `trait value for "${shortKey}"`,
+        MAX_FIELD_STRING_BYTES
+      );
+      if (!valCheck.valid) {
+        nextErrors.traits = valCheck.error;
+        break;
+      }
+    }
+    if (mintType === "nft" && !isValidMinaAddress(collectionAddress)) {
+      nextErrors.collection = "Select a valid collection first.";
+    }
+    if (!image && !imageURL) {
+      setImageError("Upload or generate an image (PNG, JPEG, WebP, or GIF, up to 5 MB).");
+      nextErrors.general = "Please fix the highlighted fields above.";
+    }
+    if (mintType === "collection" && !banner && !bannerURL) {
+      setBannerError("Upload a collection banner (PNG, JPEG, WebP, or GIF, up to 5 MB).");
+      nextErrors.general = "Please fix the highlighted fields above.";
+    }
+    setFormErrors(nextErrors);
+    return Object.keys(nextErrors).length === 0;
+  };
+
+  const handleSubmit = async (storeInCMS: boolean) => {
+    if (!addressValid) {
+      await handleConnectWallet();
       return;
     }
+    if (!validateBeforeSubmit()) return;
+
+    const selectedCollection =
+      mintType === "nft"
+        ? collections.find((c) => c.collectionAddress === collectionAddress)
+        : undefined;
+    const rawCollectionSymbol = selectedCollection?.symbol?.trim();
+    const effectiveSymbol =
+      mintType === "collection"
+        ? symbol.trim() || "NFT"
+        : rawCollectionSymbol &&
+            validateFieldByteLength(
+              rawCollectionSymbol,
+              "symbol",
+              MAX_SYMBOL_BYTES
+            ).valid
+          ? rawCollectionSymbol
+          : "NFT";
+
+    const normalizedTraits = traits.map((trait) => ({
+      key: trait.key.trim(),
+      value: trait.value.trim(),
+      isPrivate: Boolean(trait.isPrivate),
+    }));
 
     const launchData: LaunchCollectionData = {
-      symbol,
+      symbol: effectiveSymbol,
       mintType,
-      collectionAddress,
-      name: name,
-      description,
+      collectionAddress:
+        mintType === "nft" ? collectionAddress : undefined,
+      name: name.trim(),
+      description: description.trim() || undefined,
       image,
       imageURL,
-      banner,
-      bannerURL,
+      banner: mintType === "collection" ? banner : undefined,
+      bannerURL: mintType === "collection" ? bannerURL : undefined,
       adminAddress,
-      traits,
+      traits: normalizedTraits,
       collectionPermissions: permissions?.collection,
       nftPermissions: permissions?.nft,
     };
-    if (storeInCMS) {
-      if (launchData.imageURL === undefined) {
-        if (!image) {
-          log.error("LaunchForm: no image for CMS", { adminAddress });
-          return;
-        }
-        const base64 = await readFileAsync(image);
-        launchData.imageURL = await pinImage({ imageBase64: base64 });
-        if (launchData.imageURL === undefined) {
-          log.error("LaunchForm: failed to pin image for CMS", {
-            adminAddress,
-          });
-          return;
-        }
-        launchData.image = undefined;
-      }
-      const convertResult = await cmsStoreNFT({
-        data: launchData,
-      });
-      if (convertResult.success) {
-        const cmsNft = convertResult.nft;
-        const expiry = Date.now() + 1000 * 60 * 60;
-        const message: string = JSON.stringify({
-          nft: cmsNft,
-          expiry,
-        });
 
-        const signedSata = await (window as any)?.mina?.signMessage({
-          message,
-        });
-        console.log("signedSata", signedSata);
-        const signatureData: CmsSignature = {
-          data: message,
-          field: signedSata?.signature?.field,
-          scalar: signedSata?.signature?.scalar,
-          expiry,
-          publicKey: signedSata?.publicKey,
-        };
-        console.log("signatureData", signatureData);
-        const storeResult = await storeNft({
-          nft: cmsNft,
-          signature: JSON.stringify(signatureData),
-        });
-        console.log("storeResult", storeResult);
-        if (storeResult.success) {
-          console.log("NFT successfully saved for minting later");
-          // Show success popup message to user
-          toast.success("NFT successfully saved for minting later", {
-            position: "top-center",
-            autoClose: 5000,
-            hideProgressBar: false,
-            closeOnClick: true,
-            pauseOnHover: true,
-            draggable: true,
-          });
-          if (collectionAddress) {
-            await sleep(1000);
-            const nftData = await readNft({
-              collectionAddress: collectionAddress,
-            });
-            if (nftData.success) {
-              setNftData(nftData.nfts);
-            }
+    if (!storeInCMS) {
+      onLaunch(launchData);
+      return;
+    }
+
+    setSavingDraft(true);
+    setFormErrors((prev) => ({ ...prev, general: undefined, wallet: undefined }));
+    // H1: Capture collection and draft epoch BEFORE any await so account/collection switches never leak drafts
+    const saveCollectionAddress = collectionAddress;
+    const saveEpoch = draftReadEpochRef.current;
+    try {
+      // Verify active-chain wallet connection BEFORE uploading draft artwork to IPFS
+      const expectedChain = getChainId();
+      let walletInfo = await getWalletInfo();
+      if (!walletInfo.address || walletInfo.network !== expectedChain) {
+        const connectRes = await connectWallet();
+        if (!connectRes.success) {
+          setFormErrors((prev) => ({
+            ...prev,
+            wallet:
+              connectRes.error ??
+              `Switch Auro Wallet to ${expectedChain} before saving a draft.`,
+          }));
+          return;
+        }
+        walletInfo = await getWalletInfo();
+      }
+      if (!walletInfo.address || walletInfo.network !== expectedChain) {
+        setFormErrors((prev) => ({
+          ...prev,
+          wallet: `Switch Auro Wallet to ${expectedChain} before saving a draft.`,
+        }));
+        return;
+      }
+      if (walletInfo.address !== adminAddress) {
+        setAdminAddress(walletInfo.address);
+        setAddress(walletInfo.address);
+        setFormErrors((prev) => ({
+          ...prev,
+          wallet:
+            "Your Auro Wallet account changed. Select a collection for the active account and click Save draft again.",
+        }));
+        return;
+      }
+
+      const mina = getAuroProvider();
+      if (!mina?.signMessage) {
+        setFormErrors((prev) => ({
+          ...prev,
+          wallet: "Auro Wallet is required to sign and save a draft.",
+        }));
+        return;
+      }
+
+      const uploaded = await ensureIpfsImageUrl({
+        file: launchData.image,
+        existingUrl: launchData.imageURL,
+      });
+      if (!uploaded.success || !uploaded.url) {
+        setImageError(uploaded.error ?? "Failed to upload draft image to IPFS.");
+        return;
+      }
+
+      const convertResult = cmsStoreNFT({
+        data: {
+          ...launchData,
+          collectionAddress: saveCollectionAddress,
+          adminAddress: walletInfo.address,
+          image: undefined,
+          imageURL: uploaded.url,
+        },
+      });
+      if (!convertResult.success) {
+        setFormErrors((prev) => ({ ...prev, general: convertResult.error }));
+        return;
+      }
+
+      const expiry = Date.now() + 60 * 60 * 1000;
+      const message = JSON.stringify({ nft: convertResult.nft, expiry });
+
+      let signed:
+        | {
+            publicKey?: string;
+            signature?: { field?: string; scalar?: string };
+            code?: unknown;
+            message?: unknown;
           }
-        } else {
-          log.error("LaunchForm: failed to store NFT in CMS", {
-            adminAddress,
-            error: storeResult.error,
-          });
+        | undefined;
+      try {
+        signed = await mina.signMessage({ message });
+      } catch (err: unknown) {
+        setFormErrors((prev) => ({
+          ...prev,
+          wallet: formatAuroError(err),
+        }));
+        return;
+      }
+
+      const sigField =
+        signed && typeof signed === "object"
+          ? signed.signature?.field
+          : undefined;
+      const sigScalar =
+        signed && typeof signed === "object"
+          ? signed.signature?.scalar
+          : undefined;
+      if (
+        typeof sigField !== "string" ||
+        sigField.trim().length === 0 ||
+        typeof sigScalar !== "string" ||
+        sigScalar.trim().length === 0
+      ) {
+        setFormErrors((prev) => ({
+          ...prev,
+          wallet: formatAuroError(
+            signed ?? "Incomplete signature returned by Auro Wallet."
+          ),
+        }));
+        return;
+      }
+      if (
+        signed?.publicKey !== undefined &&
+        signed.publicKey !== walletInfo.address
+      ) {
+        setFormErrors((prev) => ({
+          ...prev,
+          wallet:
+            "Auro Wallet signed with a different account than the connected address. Please try again.",
+        }));
+        return;
+      }
+
+      const signatureData: CmsSignature = {
+        data: message,
+        field: sigField.trim(),
+        scalar: sigScalar.trim(),
+        expiry,
+        publicKey: walletInfo.address,
+      };
+
+      const storeResult = await storeNft({
+        nft: convertResult.nft,
+        signature: JSON.stringify(signatureData),
+      });
+
+      if (storeResult.success) {
+        toast.success("NFT draft saved for minting later.");
+        const saveScope = `${walletInfo.address}:${saveCollectionAddress}`;
+        if (
+          saveCollectionAddress &&
+          isMountedRef.current &&
+          draftReadEpochRef.current === saveEpoch &&
+          prevDraftScopeRef.current === saveScope
+        ) {
+          const cached = cachedDraftSigRef.current;
+          if (
+            isCmsReadSignatureValidFor(
+              cached,
+              walletInfo.address,
+              saveCollectionAddress
+            )
+          ) {
+            await sleep(1000);
+            if (
+              isMountedRef.current &&
+              draftReadEpochRef.current === saveEpoch &&
+              prevDraftScopeRef.current === saveScope
+            ) {
+              const refreshed = await readNft({
+                collectionAddress: saveCollectionAddress,
+                signature: cached.signature,
+              });
+              if (
+                isMountedRef.current &&
+                draftReadEpochRef.current === saveEpoch &&
+                prevDraftScopeRef.current === saveScope
+              ) {
+                if (refreshed.success) {
+                  setNftData(toDraftEntries(refreshed.nfts));
+                  setDraftsLoaded(true);
+                  setDraftsExpired(false);
+                  setDraftsError(undefined);
+                  setSelectedDraftId("");
+                } else {
+                  cachedDraftSigRef.current = null;
+                  setNftData((prev) => [
+                    ...prev,
+                    ...toDraftEntries([convertResult.nft]),
+                  ]);
+                  setDraftsLoaded(true);
+                }
+              }
+            }
+          } else {
+            // A6: Do not open the wallet a second time; add the saved draft to the page list
+            setNftData((prev) => [
+              ...prev,
+              ...toDraftEntries([convertResult.nft]),
+            ]);
+            setDraftsLoaded(true);
+            setDraftsError(undefined);
+          }
         }
       } else {
-        log.error("LaunchForm: failed to store NFT in CMS", {
-          adminAddress,
-          error: convertResult.error,
-        });
+        log.error("cms_store_nft_failed", { message: storeResult.error });
+        setFormErrors((prev) => ({
+          ...prev,
+          general: storeResult.error,
+        }));
       }
-    } else {
-      onLaunch(launchData);
+    } catch (error: unknown) {
+      const message = extractBackendErrorMessage(
+        error,
+        "Could not save NFT draft right now."
+      );
+      log.error("cms_store_nft_exception", { message });
+      setFormErrors((prev) => ({
+        ...prev,
+        general: message,
+      }));
+    } finally {
+      setSavingDraft(false);
     }
   };
+
+  const showFields =
+    mintType === "collection" ||
+    (mintType === "nft" && isValidMinaAddress(collectionAddress));
 
   return (
     <section className="relative py-24 dark:bg-jacarta-800">
@@ -397,389 +952,530 @@ export function LaunchForm({
           height={789}
           src="/img/gradient_light.jpg"
           priority
-          alt="gradient"
-          className="h-full w-full"
+          alt=""
+          className="h-full w-full object-cover"
         />
       </picture>
-      <div className="container">
-        <h1 className="pt-16 text-center font-display text-4xl font-medium text-jacarta-700 dark:text-white">
-          {mintType === "collection" ? "Launch NFT collection" : "Mint NFT"}
-        </h1>
 
-        <div className="mx-auto max-w-[48.125rem] md:flex md:items-start mt-8">
-          <div className="mb-12 md:w-1/2 md:pr-8">
-            {/* Token type */}
-            <div className="mb-6">
-              <label className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white">
+      <div className="container px-4 sm:px-6">
+        <div className="mx-auto max-w-[48.125rem] pt-10 text-center sm:pt-14">
+          <h1 className="font-display text-3xl font-medium text-jacarta-700 dark:text-white sm:text-4xl">
+            {mintType === "collection" ? "Launch NFT collection" : "Mint NFT"}
+          </h1>
+          <div className="mt-4 flex justify-center">
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => setDecryptOpen(true)}
+            >
+              <LockOpen className="h-4 w-4" aria-hidden="true" />
+              Decrypt saved key file
+            </Button>
+          </div>
+        </div>
+
+        <div className="mx-auto mt-8 max-w-[48.125rem] gap-8 md:flex md:items-start">
+          <div className="mb-10 space-y-6 md:mb-0 md:w-1/2">
+            {/* Mint type */}
+            <fieldset>
+              <legend className="mb-2 block font-display text-sm font-medium text-jacarta-700 dark:text-white">
                 Mint type
-              </label>
+              </legend>
               <div className="flex rounded-lg border border-jacarta-100 bg-white dark:border-jacarta-600 dark:bg-jacarta-700">
                 <button
-                  className={`flex-1 rounded-l-lg py-3 px-4 text-center ${
+                  type="button"
+                  aria-pressed={mintType === "collection"}
+                  className={`flex-1 rounded-l-lg px-4 py-3 text-center text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                     mintType === "collection"
                       ? "bg-accent text-white"
-                      : "hover:bg-jacarta-50 dark:text-jacarta-300 dark:hover:bg-jacarta-600"
+                      : "text-jacarta-600 hover:bg-jacarta-50 dark:text-jacarta-200 dark:hover:bg-jacarta-600"
                   }`}
                   onClick={() => setMintType("collection")}
                 >
                   Collection
                 </button>
                 <button
-                  className={`flex-1 rounded-r-lg py-3 px-4 text-center ${
+                  type="button"
+                  aria-pressed={mintType === "nft"}
+                  className={`flex-1 rounded-r-lg px-4 py-3 text-center text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                     mintType === "nft"
                       ? "bg-accent text-white"
-                      : "hover:bg-jacarta-50 dark:text-jacarta-300 dark:hover:bg-jacarta-600"
+                      : "text-jacarta-600 hover:bg-jacarta-50 dark:text-jacarta-200 dark:hover:bg-jacarta-600"
                   }`}
                   onClick={() => setMintType("nft")}
                 >
                   NFT
                 </button>
               </div>
-            </div>
+            </fieldset>
 
             {mintType === "nft" && collections.length > 0 && (
-              <div className="mb-6">
-                <label className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white">
-                  Collection
-                </label>
+              <Field
+                id={collectionSelectId}
+                label="Collection"
+                required
+                hint={
+                  collectionsTruncated
+                    ? `Showing your first ${collections.length} collections.`
+                    : undefined
+                }
+                error={formErrors.collection}
+              >
                 <select
-                  className="w-full rounded-lg border-jacarta-100 py-3 hover:ring-2 hover:ring-accent/10 focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
-                  onChange={(e) => selectCollection(e.target.value)}
+                  id={collectionSelectId}
+                  aria-invalid={Boolean(formErrors.collection)}
+                  aria-describedby={
+                    formErrors.collection
+                      ? `${collectionSelectId}-error`
+                      : collectionsTruncated
+                        ? `${collectionSelectId}-hint`
+                        : undefined
+                  }
+                  className="w-full rounded-lg border border-jacarta-100 bg-white py-3 text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white"
+                  onChange={(e) => setCollectionAddress(e.target.value)}
                   value={collectionAddress}
                 >
-                  {collections.map((collection) => (
+                  {collections.map((col) => (
                     <option
-                      key={collection.collectionAddress}
-                      value={collection.collectionAddress}
+                      key={col.collectionAddress}
+                      value={col.collectionAddress}
                     >
-                      {collection.collectionName}
+                      {col.collectionName}
                     </option>
                   ))}
                 </select>
-              </div>
+              </Field>
             )}
 
             {mintType === "nft" && collections.length === 0 && (
-              <div className="mb-6">
-                <p className="text-jacarta-500 dark:text-jacarta-300">
-                  You don't have any collections yet. Please create a collection
-                  first.
-                </p>
-              </div>
+              <p
+                role={collectionsError ? "alert" : undefined}
+                className="rounded-lg border border-jacarta-100 bg-white p-4 text-sm text-jacarta-600 dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200"
+              >
+                {collectionsError
+                  ? collectionsError
+                  : addressValid
+                    ? "You do not have any collections yet. Create a collection first."
+                    : "Connect your wallet to see your collections."}
+              </p>
             )}
 
-            {mintType === "nft" && nftData.length > 0 && (
-              <div className="mb-6">
-                <label className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white">
-                  Saved NFTs
-                </label>
-                <select
-                  className="w-full rounded-lg border-jacarta-100 py-3 hover:ring-2 hover:ring-accent/10 focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
-                  onChange={(e) => {
-                    const selectedNft = nftData.find(
-                      (nft) => nft.name === e.target.value
-                    );
-                    if (selectedNft) restoreSavedNFT(selectedNft);
-                  }}
-                >
-                  {nftData.map((nft) => (
-                    <option key={nft.name} value={nft.name}>
-                      {nft.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
-
-            {((mintType === "nft" && collectionAddress) ||
-              mintType === "collection") && (
-              <>
-                {/* Token name */}
-                <div className="mb-6">
-                  <label
-                    htmlFor="token-name"
-                    className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white"
+            {mintType === "nft" && isValidMinaAddress(collectionAddress) && (
+              <div className="space-y-3 rounded-lg border border-jacarta-100 bg-white p-4 dark:border-jacarta-600 dark:bg-jacarta-700/60">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-display text-sm font-medium text-jacarta-700 dark:text-white">
+                    Saved drafts
+                  </span>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={loadingDrafts}
+                    onClick={() => {
+                      void handleShowSavedDrafts(draftsExpired);
+                    }}
                   >
-                    {mintType === "collection"
+                    {loadingDrafts
+                      ? "Loading saved drafts..."
+                      : draftsExpired
+                        ? "Sign again to show saved drafts"
+                        : draftsLoaded
+                          ? "Refresh saved drafts"
+                          : "Show my saved drafts"}
+                  </Button>
+                </div>
+
+                {draftsError && (
+                  <p
+                    role="alert"
+                    className="text-xs font-medium text-red-700 dark:text-red-300"
+                  >
+                    {draftsError}
+                  </p>
+                )}
+
+                {draftsLoaded && nftData.length === 0 && !draftsError && (
+                  <p className="text-xs text-jacarta-500 dark:text-jacarta-300">
+                    You have no saved drafts in this collection.
+                  </p>
+                )}
+
+                {nftData.length > 0 && (
+                  <Field id={savedNftSelectId} label="Saved NFTs">
+                    <select
+                      id={savedNftSelectId}
+                      value={selectedDraftId}
+                      className="w-full rounded-lg border border-jacarta-100 bg-white py-3 text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white"
+                      onChange={(e) => {
+                        const nextId = e.target.value;
+                        setSelectedDraftId(nextId);
+                        if (!nextId) return;
+                        const found = nftData.find(
+                          (entry) => entry.id === nextId
+                        );
+                        if (found) restoreSavedNFT(found.nft);
+                      }}
+                    >
+                      <option value="">Select a saved NFT draft...</option>
+                      {nftData.map((entry, index) => {
+                        const draftName = entry.nft.name || "Unnamed draft";
+                        const hasDuplicateName =
+                          nftData.filter(
+                            (d) => (d.nft.name || "Unnamed draft") === draftName
+                          ).length > 1;
+                        return (
+                          <option key={entry.id} value={entry.id}>
+                            {hasDuplicateName
+                              ? `${draftName} (#${index + 1})`
+                              : draftName}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </Field>
+                )}
+              </div>
+            )}
+
+            {showFields && (
+              <>
+                <Field
+                  id={nameInputId}
+                  label={
+                    mintType === "collection"
                       ? "NFT collection name"
-                      : "NFT name"}
-                    <span className="text-red">*</span>
-                  </label>
+                      : "NFT name"
+                  }
+                  required
+                  hint={`Up to ${MAX_FIELD_STRING_BYTES} bytes (${utf8ByteLength(name.trim())}/${MAX_FIELD_STRING_BYTES} bytes).`}
+                  error={formErrors.name}
+                >
                   <input
+                    id={nameInputId}
                     type="text"
-                    id="token-name"
-                    className="w-full rounded-lg border-jacarta-100 py-3 hover:ring-2 hover:ring-accent/10 focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
+                    maxLength={64}
+                    required
+                    autoComplete="off"
+                    value={name}
+                    aria-invalid={Boolean(formErrors.name)}
+                    aria-describedby={
+                      formErrors.name
+                        ? `${nameInputId}-error`
+                        : `${nameInputId}-hint`
+                    }
+                    onChange={(e) => {
+                      setName(e.target.value);
+                      if (formErrors.name) {
+                        setFormErrors((prev) => ({ ...prev, name: undefined }));
+                      }
+                    }}
                     placeholder={
                       mintType === "collection"
                         ? "Enter NFT collection name"
                         : "Enter NFT name"
                     }
-                    required
-                    autoComplete="off"
-                    value={name}
-                    onChange={(e) => {
-                      const input = e.target as HTMLInputElement;
-                      setName(input.value);
-                    }}
+                    className="w-full rounded-lg border border-jacarta-100 bg-white py-3 text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
                   />
-                </div>
+                </Field>
 
-                {/* Token description */}
-                <div className="mb-6">
-                  <label
-                    htmlFor="token-description"
-                    className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white"
-                  >
-                    {mintType === "collection"
+                <Field
+                  id={descriptionInputId}
+                  label={
+                    mintType === "collection"
                       ? "NFT collection description"
-                      : "NFT description"}
-                  </label>
+                      : "NFT description"
+                  }
+                  hint="Optional, up to 500 characters."
+                >
                   <textarea
-                    id="token-description"
-                    className="w-full rounded-lg border-jacarta-100 py-3 hover:ring-2 hover:ring-accent/10 focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
+                    id={descriptionInputId}
+                    maxLength={500}
+                    rows={3}
+                    autoComplete="off"
+                    value={description}
+                    aria-describedby={`${descriptionInputId}-hint`}
+                    onChange={(e) => setDescription(e.target.value)}
                     placeholder={
                       mintType === "collection"
-                        ? "Tell the world your story about the NFT collection"
-                        : "Tell the world your story about the NFT"
+                        ? "Tell the world about your NFT collection"
+                        : "Tell the world about your NFT"
                     }
-                    rows={2}
-                    value={description}
-                    autoComplete="off"
-                    onInput={(e) => {
-                      const input = e.target as HTMLTextAreaElement;
-                      setDescription(input.value);
-                      // Adjust the number of rows based on the content
-                      const lineCount = input.value.split("\n").length;
-                      input.rows = Math.min(5, Math.max(2, lineCount));
-                    }}
-                  ></textarea>
-                </div>
+                    className="w-full rounded-lg border border-jacarta-100 bg-white py-3 text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
+                  />
+                </Field>
 
-                {/* Token symbol */}
                 {mintType === "collection" && (
-                  <div className="mb-6">
-                    <label
-                      htmlFor="token-symbol"
-                      className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white"
-                    >
-                      NFT collection symbol<span className="text-red">*</span>
-                    </label>
+                  <Field
+                    id={symbolInputId}
+                    label="NFT collection symbol"
+                    required
+                    hint={`Up to ${MAX_SYMBOL_BYTES} bytes.`}
+                    error={formErrors.symbol}
+                  >
                     <input
+                      id={symbolInputId}
                       type="text"
-                      id="token-symbol"
-                      className="w-full rounded-lg border-jacarta-100 py-3 hover:ring-2 hover:ring-accent/10 focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
-                      placeholder="Enter NFT collection symbol (max 6 chars)"
+                      maxLength={6}
                       required
                       autoComplete="off"
-                      maxLength={6}
                       value={symbol}
-                      onInput={(e) => {
-                        const input = e.target as HTMLInputElement;
-                        setSymbol(input.value);
+                      aria-invalid={Boolean(formErrors.symbol)}
+                      aria-describedby={
+                        formErrors.symbol
+                          ? `${symbolInputId}-error`
+                          : `${symbolInputId}-hint`
+                      }
+                      onChange={(e) => {
+                        setSymbol(e.target.value);
+                        if (formErrors.symbol) {
+                          setFormErrors((prev) => ({
+                            ...prev,
+                            symbol: undefined,
+                          }));
+                        }
                       }}
+                      placeholder="NFT"
+                      className="w-full rounded-lg border border-jacarta-100 bg-white py-3 text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
                     />
-                  </div>
+                  </Field>
                 )}
 
-                {/* Traits */}
-                <div className="mb-6">
-                  <label className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white">
+                <div>
+                  <span
+                    id={`${baseId}-traits-label`}
+                    className="mb-2 block font-display text-sm font-medium text-jacarta-700 dark:text-white"
+                  >
                     Traits
-                  </label>
-                  {/* <Tippy content={"Click to add"} hideOnClick={true}> */}
+                  </span>
                   <button
-                    className={`js-copy-clipboard flex w-full select-none items-center rounded-lg border bg-white py-3 px-4 hover:bg-jacarta-50 dark:bg-jacarta-700 dark:text-jacarta-300 ${
-                      addressValid
-                        ? "border-jacarta-100 dark:border-jacarta-600"
-                        : "border-2 border-red"
-                    }`}
-                    id="traits"
-                    data-bs-toggle="modal"
-                    data-bs-target="#TraitsModal"
+                    type="button"
+                    aria-label={`Edit traits: ${traitsSummary}`}
+                    aria-describedby={
+                      formErrors.traits ? `${baseId}-traits-error` : undefined
+                    }
+                    onClick={() => setTraitsOpen(true)}
+                    className="flex w-full items-center justify-between rounded-lg border border-jacarta-100 bg-white px-4 py-3 text-sm text-jacarta-700 transition-colors hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200"
                   >
-                    <span>{traitsText}</span>
-
-                    <div className="ml-auto mb-px h-4 w-4 fill-jacarta-500 dark:fill-jacarta-300">
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 24 24"
-                        width="15"
-                        height="16"
-                        className="fill-accent group-hover:fill-white rounded-md border border-accent "
-                      >
-                        <path fill="none" d="M0 0h24v24H0z" />
-                        <path d="M11 11V5h2v6h6v2h-6v6h-2v-6H5v-2z" />{" "}
-                      </svg>
-                    </div>
+                    <span className="truncate">{traitsSummary}</span>
+                    <Plus
+                      className="h-4 w-4 shrink-0 text-accent dark:text-accent-light"
+                      aria-hidden="true"
+                    />
                   </button>
-                  {/* </Tippy> */}
-                  <TraitsModal onSubmit={setTraits} />
+                  {formErrors.traits && (
+                    <p
+                      id={`${baseId}-traits-error`}
+                      role="alert"
+                      className="mt-1.5 text-xs font-medium text-red-700 dark:text-red-300"
+                    >
+                      {formErrors.traits}
+                    </p>
+                  )}
                 </div>
 
-                {/* Permissions */}
-                <div className="mb-6">
-                  <label className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white">
+                <div>
+                  <span
+                    id={`${baseId}-permissions-label`}
+                    className="mb-2 block font-display text-sm font-medium text-jacarta-700 dark:text-white"
+                  >
                     Permissions
-                  </label>
-                  {/* <Tippy content={"Click to add"} hideOnClick={true}> */}
+                  </span>
                   <button
-                    className={`js-copy-clipboard flex w-full select-none items-center rounded-lg border bg-white py-3 px-4 hover:bg-jacarta-50 dark:bg-jacarta-700 dark:text-jacarta-300 ${
-                      addressValid
-                        ? "border-jacarta-100 dark:border-jacarta-600"
-                        : "border-2 border-red"
-                    }`}
-                    id="permissions"
-                    data-bs-toggle="modal"
-                    data-bs-target="#PermissionsModal"
+                    type="button"
+                    aria-label={`Edit permissions: ${permissionsSummary}`}
+                    onClick={() => setPermissionsOpen(true)}
+                    className="flex w-full items-center justify-between rounded-lg border border-jacarta-100 bg-white px-4 py-3 text-sm text-jacarta-700 transition-colors hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200"
                   >
-                    <span>{permissionsText}</span>
-
-                    <div className="ml-auto mb-px h-4 w-4 fill-jacarta-500 dark:fill-jacarta-300">
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 24 24"
-                        width="15"
-                        height="16"
-                        className="fill-accent group-hover:fill-white rounded-md border border-accent "
-                      >
-                        <path fill="none" d="M0 0h24v24H0z" />
-                        <path d="M11 11V5h2v6h6v2h-6v6h-2v-6H5v-2z" />{" "}
-                      </svg>
-                    </div>
+                    <span>{permissionsSummary}</span>
+                    <Plus
+                      className="h-4 w-4 shrink-0 text-accent dark:text-accent-light"
+                      aria-hidden="true"
+                    />
                   </button>
-                  {/* </Tippy> */}
-                  <PermissionsModal
-                    onSubmit={setPermissions}
-                    mintType={mintType}
-                  />
                 </div>
 
-                {/* Wallet address */}
-                <div className="mb-6">
-                  <label className="mb-1 block font-display text-sm text-jacarta-700 dark:text-white">
-                    Your Wallet Address<span className="text-red">*</span>
-                  </label>
+                <div>
+                  <span
+                    id={`${baseId}-wallet-label`}
+                    className="mb-2 block font-display text-sm font-medium text-jacarta-700 dark:text-white"
+                  >
+                    Your Wallet Address
+                    <span
+                      className="ml-0.5 text-red-600 dark:text-red-400"
+                      aria-hidden="true"
+                    >
+                      *
+                    </span>
+                  </span>
                   <button
-                    className={`js-copy-clipboard flex w-full select-none items-center rounded-lg border bg-white py-3 px-4 hover:bg-jacarta-50 dark:bg-jacarta-700 dark:text-jacarta-300 ${
-                      addressValid
-                        ? "border-jacarta-100 dark:border-jacarta-600"
-                        : "border-2 border-red"
-                    }`}
-                    id="admin-address"
-                    // data-tippy-content="Copy"
+                    type="button"
+                    aria-labelledby={`${baseId}-wallet-label ${baseId}-wallet-value`}
+                    aria-describedby={
+                      formErrors.wallet ? `${baseId}-wallet-error` : undefined
+                    }
                     onClick={() => {
-                      navigator.clipboard.writeText(adminAddress ?? "");
+                      if (addressValid) {
+                        void navigator.clipboard
+                          .writeText(adminAddress)
+                          .then(() => toast.success("Wallet address copied."))
+                          .catch(() =>
+                            toast.error("Could not copy wallet address.")
+                          );
+                      } else {
+                        void handleConnectWallet();
+                      }
+                    }}
+                    className={`flex w-full items-center justify-between rounded-lg border bg-white px-4 py-3 text-sm transition-colors hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:bg-jacarta-700 ${
+                      addressValid
+                        ? "border-jacarta-100 font-mono text-jacarta-700 dark:border-jacarta-600 dark:text-jacarta-100"
+                        : "border-jacarta-200 text-jacarta-500 dark:border-jacarta-500 dark:text-jacarta-300"
+                    }`}
+                  >
+                    <span id={`${baseId}-wallet-value`} className="truncate">
+                      {addressValid
+                        ? shortenString(adminAddress, 16)
+                        : "Click to connect Auro Wallet"}
+                    </span>
+                    <Copy
+                      className="h-4 w-4 shrink-0 text-jacarta-400 dark:text-jacarta-300"
+                      aria-hidden="true"
+                    />
+                  </button>
+                  {formErrors.wallet && (
+                    <p
+                      id={`${baseId}-wallet-error`}
+                      role="alert"
+                      className="mt-1.5 text-xs font-medium text-red-700 dark:text-red-300"
+                    >
+                      {formErrors.wallet}
+                    </p>
+                  )}
+                </div>
+
+                {formErrors.general && (
+                  <p
+                    role="alert"
+                    className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-sm text-red-700 dark:border-red-800 dark:bg-red-950/40 dark:text-red-200"
+                  >
+                    {formErrors.general}
+                  </p>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3 pt-2">
+                  <Button
+                    variant="primary"
+                    size="lg"
+                    disabled={savingDraft}
+                    onClick={() => {
+                      void handleSubmit(false);
                     }}
                   >
-                    <span>{shortenString(adminAddress, 14) ?? ""}</span>
+                    {addressValid
+                      ? mintType === "collection"
+                        ? "Launch NFT collection"
+                        : "Mint NFT"
+                      : "Connect Wallet"}
+                  </Button>
 
-                    <div className="ml-auto mb-px h-4 w-4 fill-jacarta-500 dark:fill-jacarta-300">
-                      <svg
-                        xmlns="http://www.w3.org/2000/svg"
-                        viewBox="0 0 24 24"
-                        width="15"
-                        height="16"
-                      >
-                        <path fill="none" d="M0 0h24v24H0z"></path>
-                        <path d="M7 7V3a1 1 0 0 1 1-1h13a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-4v3.993c0 .556-.449 1.007-1.007 1.007H3.007A1.006 1.006 0 0 1 2 20.993l.003-12.986C2.003 7.451 2.452 7 3.01 7H7zm2 0h6.993C16.549 7 17 7.449 17 8.007V15h3V4H9v3zM4.003 9L4 20h11V9H4.003z"></path>
-                      </svg>
-                    </div>
-                  </button>
+                  {addressValid && mintType === "nft" && (
+                    <Button
+                      variant="secondary"
+                      size="lg"
+                      disabled={savingDraft}
+                      onClick={() => {
+                        void handleSubmit(true);
+                      }}
+                    >
+                      {savingDraft ? "Saving draft..." : "Save draft"}
+                    </Button>
+                  )}
                 </div>
-
-                {/* <Tippy content={launchTip}> */}
-                <button
-                  onClick={() => launchToken({ storeInCMS: false })}
-                  disabled={buttonDisabled}
-                  className={`rounded-full py-3 px-8 text-center font-semibold transition-all ${
-                    buttonDisabled
-                      ? "bg-jacarta-300 text-white cursor-not-allowed"
-                      : "bg-accent text-white shadow-accent-volume hover:bg-accent-dark"
-                  }`}
-                >
-                  {addressValid
-                    ? mintType === "collection"
-                      ? "Launch NFT collection"
-                      : "Mint NFT"
-                    : "Connect Wallet"}
-                </button>
-                {addressValid && mintType === "nft" && (
-                  <button
-                    onClick={() => launchToken({ storeInCMS: true })}
-                    disabled={buttonDisabled}
-                    className={`rounded-full ml-10 py-3 px-8 text-center font-semibold transition-all ${
-                      buttonDisabled
-                        ? "bg-jacarta-300 text-white cursor-not-allowed"
-                        : "bg-accent text-white shadow-accent-volume hover:bg-accent-dark"
-                    }`}
-                  >
-                    Save draft
-                  </button>
-                )}
               </>
             )}
-            {/* </Tippy> */}
           </div>
-          {((mintType === "nft" && collectionAddress) ||
-            mintType === "collection") && (
-            <>
-              <div className="mb-12 md:w-1/2 md:pr-8">
-                <div className="mb-6 flex space-x-5 md:pl-8 shrink-0">
-                  <FileUpload
-                    setImage={setImage}
-                    setImageURL={setImageURL}
-                    url={imageURL}
-                    label={
-                      mintType === "collection"
-                        ? "NFT collection image"
-                        : "NFT image"
-                    }
-                  />
-                </div>
-                {imageError && (
-                  <div className="mb-6 flex space-x-5 md:pl-8 shrink-0">
-                    <p className="text-red">{imageError}</p>
-                  </div>
-                )}
-                {symbol && name && address && !imageError && (
-                  <div className="mb-6 flex space-x-5 md:pl-8 shrink-0">
-                    <button
-                      onClick={generateImageWithAI}
-                      disabled={imageGenerating || imageError !== undefined}
-                      className="rounded-full bg-accent py-1 px-6 text-center text-white shadow-accent-volume transition-all hover:bg-accent-dark text-sm"
-                    >
-                      {imageGenerating
-                        ? "Generating..."
-                        : "Generate image with AI"}
-                    </button>
-                  </div>
-                )}
 
-                {mintType === "collection" && (
-                  <div className="mb-6 flex space-x-5 md:pl-8 shrink-0">
-                    <FileUpload
-                      setImage={setBanner}
-                      setImageURL={setBannerURL}
-                      url={bannerURL}
-                      label="NFT collection banner"
-                      description="Upload a banner image (max 5MB). Recommended size is 1920x300 pixels."
-                    />
-                  </div>
-                )}
+          {showFields && (
+            <div className="space-y-6 md:w-1/2">
+              <FileUpload
+                setImage={handleSelectImageFile}
+                setImageURL={setImageURL}
+                file={image}
+                url={imageURL}
+                label={
+                  mintType === "collection"
+                    ? "NFT collection image"
+                    : "NFT image"
+                }
+                description="PNG, JPEG, WebP, or GIF up to 5 MB."
+                error={imageError}
+                onValidationError={setImageError}
+              />
 
-                <div className="mb-6 flex space-x-5 md:pl-8 shrink-0">
-                  <button
-                    onClick={generateRandomData}
-                    className="rounded-full bg-accent py-1 px-6 text-center text-white shadow-accent-volume transition-all hover:bg-accent-dark text-sm"
+              {symbol.trim() && name.trim() && (
+                <div>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    disabled={imageGenerating}
+                    onClick={() => {
+                      void handleGenerateImageWithAI();
+                    }}
                   >
-                    Generate random data
-                  </button>
+                    <Sparkles className="h-4 w-4" aria-hidden="true" />
+                    {imageGenerating
+                      ? "Generating AI image..."
+                      : "Generate image with AI"}
+                  </Button>
                 </div>
+              )}
+
+              {mintType === "collection" && (
+                <FileUpload
+                  setImage={setBanner}
+                  setImageURL={setBannerURL}
+                  file={banner}
+                  url={bannerURL}
+                  label="NFT collection banner"
+                  description="PNG, JPEG, WebP, or GIF up to 5 MB. Recommended 1920x300 px."
+                  error={bannerError}
+                  onValidationError={setBannerError}
+                />
+              )}
+
+              <div>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleGenerateRandomData}
+                >
+                  Generate random data
+                </Button>
               </div>
-            </>
+            </div>
           )}
         </div>
       </div>
+
+      <TraitsModal
+        open={traitsOpen}
+        onOpenChange={setTraitsOpen}
+        initialTraits={traits}
+        onSubmit={(nextTraits) => {
+          setTraits(nextTraits);
+          if (formErrors.traits) {
+            setFormErrors((prev) => ({ ...prev, traits: undefined }));
+          }
+        }}
+      />
+
+      <PermissionsModal
+        open={permissionsOpen}
+        onOpenChange={setPermissionsOpen}
+        initialPermissions={permissions}
+        onSubmit={setPermissions}
+        mintType={mintType}
+      />
+
+      <DecryptKeysDialog open={decryptOpen} onOpenChange={setDecryptOpen} />
     </section>
   );
 }

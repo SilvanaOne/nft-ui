@@ -1,14 +1,29 @@
-/* eslint-disable react/no-unescaped-entities */
-import React, { useState } from "react";
-import { Trait } from "@/lib/token";
+"use client";
+
 import { TraitModalForm } from "@/components/token/TraitModal";
+import type { Trait } from "@/lib/token";
 
 export interface TraitsModalProps {
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  initialTraits?: Trait[];
   onSubmit: (traits: Trait[]) => void;
 }
 
-export function TraitsModal({ onSubmit }: TraitsModalProps) {
+export function TraitsModal({
+  open,
+  onOpenChange,
+  initialTraits,
+  onSubmit,
+}: TraitsModalProps) {
   return (
-    <TraitModalForm onSubmit={onSubmit} title="Traits" buttonText="Save" />
+    <TraitModalForm
+      open={open}
+      onOpenChange={onOpenChange}
+      initialTraits={initialTraits}
+      onSubmit={onSubmit}
+      title="Traits"
+      buttonText="Save traits"
+    />
   );
 }

@@ -1,24 +1,25 @@
-"use client";
+import type { Metadata } from "next";
 import TokenFooter from "@/components/footer/TokenFooter";
-//import TokenHeader from "@/components/headers/TokenHeader";
 import LaunchToken from "@/components/launch/Create";
-import { FC } from "react";
-import { getSiteName } from "@/lib/chain";
+import { LaunchTokenProvider } from "@/context/launch";
 
-// export const metadata = {
-//   title: `${getSiteName()} | Launchpad`,
-// };
+export const maxDuration = 60;
 
-const LaunchTokenPage: FC = () => {
+export const metadata: Metadata = {
+  title: "Create NFT or Collection",
+  description:
+    "Launch a new Mina NFT collection or mint an NFT with optional AI artwork generation.",
+};
+
+export default function CreatePage() {
   return (
     <>
-      {/* <TokenHeader showSearch={false} /> */}
-      <main>
-        <LaunchToken />
+      <main id="main-content">
+        <LaunchTokenProvider>
+          <LaunchToken />
+        </LaunchTokenProvider>
       </main>
       <TokenFooter />
     </>
   );
-};
-
-export default LaunchTokenPage;
+}

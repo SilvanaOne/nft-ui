@@ -1,0 +1,11 @@
+# Exclude local secrets, plans, tests, and CI toolchains from Vercel uploads
+.env
+.env.*
+!.env.local.example
+*.backup
+.github
+ci
+docs
+plans
+tests
+dist

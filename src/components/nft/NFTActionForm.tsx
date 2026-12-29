@@ -1,8 +1,11 @@
 "use client";
-/* eslint-disable react/no-unescaped-entities */
-import React, { useState } from "react";
-import { checkAddress } from "@/lib/address";
-import { TokenActionFormData } from "@/context/action";
+
+import { Plus, X } from "lucide-react";
+import { useId, useRef, useState } from "react";
+import { Button } from "@/components/ui/button";
+import { Field } from "@/components/ui/field";
+import type { TokenActionFormData } from "@/context/action";
+import { isValidMinaAddress, parsePositivePriceString } from "@/lib/validation";
 
 export interface TokenActionFormProps {
   onSubmit: (data: TokenActionFormData, isSecondButton: boolean) => void;
@@ -19,6 +22,7 @@ export interface TokenActionFormProps {
   showSecondButton?: boolean;
   secondButtonText?: string;
   disableButton?: boolean;
+  disabledHint?: string;
 }
 
 export function TokenActionForm({
@@ -31,192 +35,258 @@ export function TokenActionForm({
   showPrice,
   showSalePrice,
   showAddMore,
-  showAmount,
   price,
   showSecondButton,
   secondButtonText,
   disableButton,
+  disabledHint,
 }: TokenActionFormProps) {
-  async function onChangeAddress(
-    index: number,
-    e: React.ChangeEvent<HTMLInputElement>
-  ) {
-    const newAddresses = [...data.addresses];
-    newAddresses[index] = e.target.value;
-    onChange({ ...data, addresses: newAddresses });
+  const baseId = useId();
+  const [priceText, setPriceText] = useState<string>(
+    data.salePrice !== undefined ? String(data.salePrice) : ""
+  );
+  const [addressErrors, setAddressErrors] = useState<Record<number, string>>(
+    {}
+  );
+  const [priceError, setPriceError] = useState<string | undefined>(undefined);
+  const nextKeyRef = useRef(1);
+  const [rowKeys, setRowKeys] = useState<string[]>(() => ["addr-0"]);
 
-    const isValid =
-      e.target.value.length === 0 ? true : await checkAddress(e.target.value);
-    if (isValid) {
-      e.target.style.border = "";
+  const addresses = data.addresses.length > 0 ? data.addresses : [""];
+  const resolvedRows = addresses.map((address, index) => ({
+    key: rowKeys[index] ?? `addr-slot-${address || "empty"}`,
+    address,
+    index,
+  }));
+
+  const handleAddressChange = (index: number, value: string) => {
+    const nextAddresses = addresses.map((addr, i) =>
+      i === index ? value : addr
+    );
+    onChange({ ...data, addresses: nextAddresses });
+
+    const trimmed = value.trim();
+    if (trimmed.length === 0 || isValidMinaAddress(trimmed)) {
+      setAddressErrors((prev) => {
+        const copy = { ...prev };
+        delete copy[index];
+        return copy;
+      });
     } else {
-      e.target.style.border = "2px solid red";
-    }
-  }
-
-  // async function onChangeAmount(e: React.ChangeEvent<HTMLInputElement>) {
-  //   onChange({ ...data, amount: parseFloat(e.target.value) });
-  // }
-
-  // async function onChangePrice(e: React.ChangeEvent<HTMLInputElement>) {
-  //   onChange({ ...data, price: parseFloat(e.target.value) });
-  // }
-
-  const handleSubmit = (isSecondButton: boolean) => {
-    if (onSubmit) {
-      onSubmit(data, isSecondButton);
+      setAddressErrors((prev) => ({
+        ...prev,
+        [index]: "Enter a valid Mina address starting with B62.",
+      }));
     }
   };
 
+  const handlePriceChange = (raw: string) => {
+    setPriceText(raw);
+    if (raw.trim() === "") {
+      setPriceError(undefined);
+      onChange({ ...data, salePrice: undefined });
+      return;
+    }
+    const parsed = parsePositivePriceString(raw, 3);
+    if (parsed.valid) {
+      setPriceError(undefined);
+      onChange({ ...data, salePrice: parsed.value });
+    } else {
+      setPriceError(parsed.error);
+      onChange({ ...data, salePrice: undefined });
+    }
+  };
+
+  const handlePrimarySubmit = () => {
+    let valid = true;
+
+    if (showAddress) {
+      const nextErrors: Record<number, string> = {};
+      addresses.forEach((addr, idx) => {
+        const trimmed = addr.trim();
+        if (!isValidMinaAddress(trimmed)) {
+          nextErrors[idx] = "Enter a valid Mina address starting with B62.";
+          valid = false;
+        }
+      });
+      setAddressErrors(nextErrors);
+    }
+
+    let resolvedPrice = data.salePrice;
+    if (showPrice) {
+      const parsed = parsePositivePriceString(priceText, 3);
+      if (!parsed.valid) {
+        setPriceError(parsed.error);
+        valid = false;
+      } else {
+        setPriceError(undefined);
+        resolvedPrice = parsed.value;
+      }
+    }
+
+    if (!valid) return;
+
+    onSubmit(
+      {
+        ...data,
+        addresses: addresses.map((a) => a.trim()),
+        ...(showPrice ? { salePrice: resolvedPrice } : {}),
+      },
+      false
+    );
+  };
+
+  const priceInputId = `${baseId}-price`;
+  const addressLabelBase =
+    buttonText.toLowerCase() === "approve"
+      ? "Approved Mina address"
+      : "Recipient Mina address";
+
   return (
-    <div className="w-full max-w-3xl mx-auto bg-white dark:bg-jacarta-700 rounded-lg shadow-lg">
-      <div className="p-6">
-        {title && (
-          <h5 className="text-lg font-semibold mb-4 text-jacarta-700 dark:text-white">
-            {title}
-          </h5>
-        )}
-        {showSalePrice && (
-          <h5 className="text-sm mb-4 text-jacarta-700 dark:text-white">
-            Sale Price : {price ? price?.toString() + " MINA" : "Not on sale"}
-          </h5>
-        )}
-        {showAddress && (
-          <>
-            <div className="relative my-3 flex items-center" key="title-mint">
-              <div className="w-3/4 flex justify-center">
-                <label className="mb-3 text-sm block font-display font-semibold text-jacarta-700 dark:text-white text-center">
-                  Address
-                </label>
-              </div>
-            </div>
+    <form
+      noValidate
+      onSubmit={(e) => {
+        e.preventDefault();
+        if (!disableButton) {
+          handlePrimarySubmit();
+        }
+      }}
+      className="mx-auto w-full max-w-2xl rounded-xl border border-jacarta-100 bg-white p-6 dark:border-jacarta-600 dark:bg-jacarta-800"
+    >
+      {title && (
+        <h3 className="mb-4 font-display text-lg font-semibold text-jacarta-700 dark:text-white">
+          {title}
+        </h3>
+      )}
 
-            {/* TODO: add custom memo */}
+      {showSalePrice && (
+        <p className="mb-4 text-sm text-jacarta-700 dark:text-jacarta-100">
+          Sale price:{" "}
+          <span className="font-semibold tabular-nums">
+            {typeof price === "number" && price > 0
+              ? `${price} MINA`
+              : "Not currently listed for sale"}
+          </span>
+        </p>
+      )}
 
-            {(data?.addresses ?? []).map((address, index) => (
-              <div className="relative flex items-center mb-3" key={index}>
-                <button
-                  onClick={() =>
-                    onChange({
-                      ...data,
-                      addresses: data.addresses.filter((_, i) => i !== index),
-                    })
-                  }
-                  className="flex h-12 w-12 shrink-0 items-center justify-center self-end rounded-l-lg border border-r-0 border-jacarta-100 bg-jacarta-50 hover:bg-jacarta-100 dark:border-jacarta-600 dark:bg-jacarta-700"
-                >
-                  <svg
-                    xmlns="http://www.w3.org/2000/svg"
-                    viewBox="0 0 24 24"
-                    width="24"
-                    height="24"
-                    className="h-6 w-6 fill-jacarta-500 dark:fill-jacarta-300"
-                  >
-                    <path fill="none" d="M0 0h24v24H0z"></path>
-                    <path d="M12 10.586l4.95-4.95 1.414 1.414-4.95 4.95 4.95 4.95-1.414 1.414-4.95-4.95-4.95 4.95-1.414-1.414 4.95-4.95-4.95-4.95L7.05 5.636z"></path>
-                  </svg>
-                </button>
-
-                <div className="w-4/5">
+      {showAddress && (
+        <div className="space-y-4">
+          {resolvedRows.map(({ key: rowKey, address, index }) => {
+            const inputId = `${baseId}-${rowKey}`;
+            const error = addressErrors[index];
+            return (
+              <Field
+                key={rowKey}
+                id={inputId}
+                label={
+                  addresses.length > 1
+                    ? `${addressLabelBase} ${index + 1}`
+                    : addressLabelBase
+                }
+                required
+                error={error}
+              >
+                <div className="flex items-center gap-2">
+                  {showAddMore && addresses.length > 1 && (
+                    <button
+                      type="button"
+                      aria-label={`Remove address ${index + 1}`}
+                      onClick={() => {
+                        setRowKeys((prev) => prev.filter((_, i) => i !== index));
+                        onChange({
+                          ...data,
+                          addresses: addresses.filter((_, i) => i !== index),
+                        });
+                      }}
+                      className="inline-flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-jacarta-100 bg-jacarta-50 text-jacarta-600 hover:border-red-600 hover:text-red-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200 dark:hover:text-red-300"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  )}
                   <input
+                    id={inputId}
                     type="text"
-                    className="h-12 w-full rounded-r-lg border border-jacarta-100 text-sm focus:ring-inset focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder-jacarta-300"
-                    placeholder="address (B62...)"
-                    value={address ?? ""}
-                    onChange={(e) => onChangeAddress(index, e)}
+                    autoComplete="off"
+                    value={address}
+                    aria-invalid={Boolean(error)}
+                    aria-describedby={error ? `${inputId}-error` : undefined}
+                    onChange={(e) => handleAddressChange(index, e.target.value)}
+                    placeholder="B62..."
+                    className="h-11 w-full rounded-lg border border-jacarta-100 bg-white px-3 font-mono text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
                   />
                 </div>
-              </div>
-            ))}
+              </Field>
+            );
+          })}
 
-            {showAddMore && (
-              <button
-                onClick={() =>
-                  onChange({
-                    ...data,
-                    addresses: [...data.addresses, ""],
-                  })
-                }
-                className="mt-2 rounded-full border-2 border-accent py-2 px-8 text-center text-sm font-semibold text-accent transition-all hover:bg-accent hover:text-white"
-              >
-                Add More
-              </button>
-            )}
-          </>
-        )}
-
-        {(showPrice || showAmount) && (
-          <div className="mt-4 grid grid-cols-2 gap-4">
-            {showAmount && (
-              <div>
-                <label className="mb-2 block font-display text-sm font-semibold text-jacarta-700 dark:text-white">
-                  Amount
-                </label>
-                <input
-                  type="number"
-                  className="w-full rounded-lg border border-jacarta-100 py-3 px-3 text-sm focus:ring-inset focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder-jacarta-300"
-                  placeholder="Enter amount"
-                  value={data.amount ?? ""}
-                  onChange={(e) => {
-                    let amount = e.target.value === "" ? undefined : parseFloat(e.target.value);
-                    if (amount===0) {
-                      amount = undefined;
-                    }
-                    onChange({
-                      ...data,
-                      amount,
-                    });
-                  }}
-                />
-              </div>
-            )}
-            {showPrice && (
-              <div>
-                <label className="mb-2 block font-display text-sm font-semibold text-jacarta-700 dark:text-white">
-                  Price
-                </label>
-                <input
-                  type="number"
-                  className="w-full rounded-lg border border-jacarta-100 py-3 px-3 text-sm focus:ring-inset focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder-jacarta-300"
-                  placeholder="Enter price"
-                  value={data.salePrice ?? ""}
-                  onChange={(e) => {
-                    let amount = e.target.value === "" ? undefined : parseFloat(e.target.value);
-                    if (amount===0) {
-                      amount = undefined;
-                    }
-                    onChange({
-                      ...data,
-                      salePrice: amount,
-                    });
-                  }}
-                />
-              </div>
-            )}
-          </div>
-        )}
-
-        <div className="mt-6 flex justify-center">
-          <button
-            onClick={() => handleSubmit(false)}
-            disabled={disableButton}
-            className={`rounded-full py-3 px-8 text-center font-semibold text-white transition-all ${
-              disableButton
-                ? "bg-jacarta-300 cursor-not-allowed"
-                : "bg-accent shadow-accent-volume hover:bg-accent-dark"
-            }`}
-          >
-            {buttonText}
-          </button>
-          {showSecondButton && (
-            <button
-              onClick={() => handleSubmit(true)}
-              className="ml-8 rounded-full bg-accent py-3 px-8 text-center font-semibold text-white shadow-accent-volume transition-all hover:bg-accent-dark"
+          {showAddMore && (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                const newKey = `addr-${nextKeyRef.current}`;
+                nextKeyRef.current += 1;
+                setRowKeys((prev) => [...prev, newKey]);
+                onChange({ ...data, addresses: [...addresses, ""] });
+              }}
             >
-              {secondButtonText ?? "Cancel"}
-            </button>
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              Add address
+            </Button>
           )}
         </div>
+      )}
+
+      {showPrice && (
+        <div className="mt-4">
+          <Field
+            id={priceInputId}
+            label="Sale price (MINA)"
+            required
+            hint="Positive number with up to 3 decimal places (for example 1.5)."
+            error={priceError}
+          >
+            <input
+              id={priceInputId}
+              type="text"
+              inputMode="decimal"
+              autoComplete="off"
+              value={priceText}
+              aria-invalid={Boolean(priceError)}
+              aria-describedby={
+                priceError ? `${priceInputId}-error` : `${priceInputId}-hint`
+              }
+              onChange={(e) => handlePriceChange(e.target.value)}
+              placeholder="e.g. 10.5"
+              className="h-11 w-full rounded-lg border border-jacarta-100 bg-white px-3 text-sm tabular-nums text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:placeholder:text-jacarta-300"
+            />
+          </Field>
+        </div>
+      )}
+
+      {disableButton && disabledHint && (
+        <p className="mt-4 text-xs text-jacarta-500 dark:text-jacarta-300">
+          {disabledHint}
+        </p>
+      )}
+
+      <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
+        <Button type="submit" variant="primary" size="lg" disabled={disableButton}>
+          {buttonText}
+        </Button>
+
+        {showSecondButton && (
+          <Button
+            variant="destructive"
+            size="lg"
+            disabled={disableButton}
+            onClick={() => onSubmit(data, true)}
+          >
+            {secondButtonText ?? "Cancel"}
+          </Button>
+        )}
       </div>
-    </div>
+    </form>
   );
 }

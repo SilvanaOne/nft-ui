@@ -1,168 +1,108 @@
-import Image from "next/image";
-import {
+"use client";
+
+import type {
   CollectionInfo,
-  NftInfo,
   TokenHolder,
   TransactionData,
 } from "@silvana-one/api";
+import { Activity, Grid, Users } from "lucide-react";
+import Image from "next/image";
 import TokenList from "@/components/home/TokenList";
-import { Loading } from "./Loading";
-import { Transactions } from "./Transactions";
+import { TableRowsSkeleton } from "@/components/ui/skeleton";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Holders } from "./Holders";
-import { getChain } from "@/lib/chain";
-const chain = getChain();
-// import Charts from "./Charts";
-// import Items from "./Items";
-// import Records from "./Records";
+import { Transactions } from "./Transactions";
+
+export interface CollectionProps {
+  item: CollectionInfo;
+  transactions?: TransactionData[];
+  transactionsLoading?: boolean;
+  transactionsError?: string;
+  holders?: TokenHolder[];
+  holdersLoading?: boolean;
+  holdersError?: string;
+}
 
 export default function Collection({
   item,
   transactions,
+  transactionsLoading = false,
+  transactionsError,
   holders,
-}: {
-  item: CollectionInfo;
-  transactions?: TransactionData[];
-  holders?: TokenHolder[];
-}) {
+  holdersLoading = false,
+  holdersError,
+}: CollectionProps) {
   return (
-    <section className="relative py-24">
+    <section className="relative py-16 sm:py-24">
       <picture className="pointer-events-none absolute inset-0 -z-10 dark:hidden">
         <Image
           width={1920}
           height={789}
           src="/img/gradient_light.jpg"
-          alt="gradient"
-          className="h-full w-full"
+          alt=""
+          className="h-full w-full object-cover"
         />
       </picture>
       <div className="container">
-        {/* Tabs Nav */}
-        <ul
-          className="nav nav-tabs mb-12 flex items-center justify-center border-b border-jacarta-100 dark:border-jacarta-600"
-          role="tablist"
-        >
-          <li className="nav-item" role="presentation">
-            <button
-              className="nav-link active relative flex items-center whitespace-nowrap py-3 px-6 text-jacarta-400 hover:text-jacarta-700 dark:hover:text-white"
-              id="items-tab"
-              data-bs-toggle="tab"
-              data-bs-target="#items"
-              type="button"
-              role="tab"
-              aria-controls="items"
-              aria-selected="true"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="mr-1 h-5 w-5 fill-current"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M13 21V11h8v10h-8zM3 13V3h8v10H3zm6-2V5H5v6h4zM3 21v-6h8v6H3zm2-2h4v-2H5v2zm10 0h4v-6h-4v6zM13 3h8v6h-8V3zm2 2v2h4V5h-4z" />
-              </svg>
-              <span className="font-display text-base font-medium">Items</span>
-            </button>
-          </li>
-          <li className="nav-item" role="presentation">
-            <button
-              className="nav-link relative flex items-center whitespace-nowrap py-3 px-6 text-jacarta-400 hover:text-jacarta-700 dark:hover:text-white"
-              id="holders-tab"
-              data-bs-toggle="tab"
-              data-bs-target="#holders"
-              type="button"
-              role="tab"
-              aria-controls="holders"
-              aria-selected="false"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="mr-1 h-5 w-5 fill-current"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M4 5v14h16V5H4zM3 3h18a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm11.793 6.793L13 8h5v5l-1.793-1.793-3.864 3.864-2.121-2.121-2.829 2.828-1.414-1.414 4.243-4.243 2.121 2.122 2.45-2.45z" />
-              </svg>
-              <span className="font-display text-base font-medium">
-                Holders
-              </span>
-            </button>
-          </li>
-          <li className="nav-item" role="presentation">
-            <button
-              className="nav-link relative flex items-center whitespace-nowrap py-3 px-6 text-jacarta-400 hover:text-jacarta-700 dark:hover:text-white"
-              id="activity-tab"
-              data-bs-toggle="tab"
-              data-bs-target="#activity"
-              type="button"
-              role="tab"
-              aria-controls="activity"
-              aria-selected="false"
-            >
-              <svg
-                xmlns="http://www.w3.org/2000/svg"
-                viewBox="0 0 24 24"
-                width="24"
-                height="24"
-                className="mr-1 h-5 w-5 fill-current"
-              >
-                <path fill="none" d="M0 0h24v24H0z" />
-                <path d="M4 5v14h16V5H4zM3 3h18a1 1 0 0 1 1 1v16a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1zm11.793 6.793L13 8h5v5l-1.793-1.793-3.864 3.864-2.121-2.121-2.829 2.828-1.414-1.414 4.243-4.243 2.121 2.122 2.45-2.45z" />
-              </svg>
-              <span className="font-display text-base font-medium">
-                Activity
-              </span>
-            </button>
-          </li>
-        </ul>
+        <Tabs defaultValue="items">
+          <TabsList className="justify-center">
+            <TabsTrigger value="items">
+              <Grid className="h-4 w-4" aria-hidden="true" />
+              <span>Items</span>
+            </TabsTrigger>
+            <TabsTrigger value="holders">
+              <Users className="h-4 w-4" aria-hidden="true" />
+              <span>Holders</span>
+            </TabsTrigger>
+            <TabsTrigger value="activity">
+              <Activity className="h-4 w-4" aria-hidden="true" />
+              <span>Activity</span>
+            </TabsTrigger>
+          </TabsList>
 
-        <div className="tab-content">
-          {/* Items Tab */}
-          <div
-            className="tab-pane fade show active"
-            id="items"
-            role="tabpanel"
-            aria-labelledby="items-tab"
-          >
+          <TabsContent value="items">
             <TokenList
               title={undefined}
-              showIcon={false}
               hideSidebar={true}
               collectionAddress={item.collectionAddress}
-              key="collection-list"
+              key={`collection-list-${item.collectionAddress}`}
             />
-          </div>
-          {/* end items tab */}
+          </TabsContent>
 
-          {/* Holders Tab */}
-          <div
-            className="tab-pane fade"
-            id="holders"
-            role="tabpanel"
-            aria-labelledby="holders-tab"
-          >
-            {holders && <Holders holders={holders} />}
-            {!holders && <Loading />}
-          </div>
-          {/* end holders tab */}
+          <TabsContent value="holders">
+            <div aria-live="polite">
+              {holdersLoading ? (
+                <TableRowsSkeleton rows={5} />
+              ) : holdersError ? (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red/30 bg-red/10 p-4 text-sm text-jacarta-700 dark:text-white"
+                >
+                  {holdersError}
+                </div>
+              ) : (
+                <Holders holders={holders ?? []} />
+              )}
+            </div>
+          </TabsContent>
 
-          {/* Activity Tab */}
-          <div
-            className="tab-pane fade"
-            id="activity"
-            role="tabpanel"
-            aria-labelledby="activity-tab"
-          >
-            {transactions && chain !== "zeko:testnet" && (
-              <Transactions transactions={transactions} />
-            )}
-            {!transactions && chain !== "zeko:testnet" && <Loading />}
-          </div>
-          {/* end activity tab */}
-        </div>
+          <TabsContent value="activity">
+            <div aria-live="polite">
+              {transactionsLoading ? (
+                <TableRowsSkeleton rows={5} />
+              ) : transactionsError ? (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-red/30 bg-red/10 p-4 text-sm text-jacarta-700 dark:text-white"
+                >
+                  {transactionsError}
+                </div>
+              ) : (
+                <Transactions transactions={transactions ?? []} />
+              )}
+            </div>
+          </TabsContent>
+        </Tabs>
       </div>
     </section>
   );

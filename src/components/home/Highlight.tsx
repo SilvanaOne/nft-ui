@@ -1,28 +1,62 @@
-import React from "react";
-
-import { NftInfo } from "@silvana-one/api";
+import type React from "react";
 
 interface HighlightProps {
-  item: NftInfo;
-  attribute: string;
+  text: string;
+  query?: string;
 }
 
-const Highlight: React.FC<HighlightProps> = ({ item, attribute }) => {
-  const text =
-    (item as any)._highlightResult?.[attribute]?.value ??
-    (item as any)[attribute] ??
-    "";
-  const parts = text.split(/(<em>|<\/em>)/);
-  const beforeEm = parts[0];
-  const middleEm = parts.length > 2 ? parts[2] : "";
-  const afterEm = parts.length > 4 ? parts[4] : "";
+const Highlight: React.FC<HighlightProps> = ({ text, query = "" }) => {
+  const trimmed = query.trim();
+  if (!trimmed || !text) {
+    return <>{text}</>;
+  }
+
+  const lowerText = text.toLowerCase();
+  const lowerQuery = trimmed.toLowerCase();
+  const segments: Array<{ key: string; value: string; match: boolean }> = [];
+
+  let cursor = 0;
+  while (cursor < text.length) {
+    const matchIndex = lowerText.indexOf(lowerQuery, cursor);
+    if (matchIndex === -1) {
+      segments.push({
+        key: `t-${cursor}`,
+        value: text.slice(cursor),
+        match: false,
+      });
+      break;
+    }
+    if (matchIndex > cursor) {
+      segments.push({
+        key: `t-${cursor}`,
+        value: text.slice(cursor, matchIndex),
+        match: false,
+      });
+    }
+    const end = matchIndex + trimmed.length;
+    segments.push({
+      key: `m-${matchIndex}`,
+      value: text.slice(matchIndex, end),
+      match: true,
+    });
+    cursor = end;
+  }
 
   return (
-    <span>
-      {beforeEm}
-      <span className="bg-highlightBg text-highlightText">{middleEm}</span>
-      {afterEm}
-    </span>
+    <>
+      {segments.map((seg) =>
+        seg.match ? (
+          <mark
+            key={seg.key}
+            className="rounded-xs bg-highlightBg px-0.5 text-highlightText"
+          >
+            {seg.value}
+          </mark>
+        ) : (
+          <span key={seg.key}>{seg.value}</span>
+        )
+      )}
+    </>
   );
 };
 

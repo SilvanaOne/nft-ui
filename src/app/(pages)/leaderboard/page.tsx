@@ -1,18 +1,16 @@
-"use client";
-
+import type { Metadata } from "next";
 import TokenFooter from "@/components/footer/TokenFooter";
-//import TokenHeader from "@/components/headers/TokenHeader";
 import { Leaderboard } from "@/components/nft/Leaderboard";
 
-// export const metadata = {
-//   title: "Privacy Policy || MinaTokens.com",
-// };
+export const metadata: Metadata = {
+  title: "Leaderboard",
+  description: "Top Mina NFT collections and collectors.",
+};
 
 export default function LeaderboardPage() {
   return (
     <>
-      {/* <TokenHeader showSearch={false} /> */}
-      <main className="mt-24">
+      <main id="main-content" className="pt-20 sm:pt-24">
         <Leaderboard />
       </main>
       <TokenFooter />

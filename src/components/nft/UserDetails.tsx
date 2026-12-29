@@ -1,210 +1,319 @@
 "use client";
-import { useTokenDetails } from "@/context/details";
-import Image from "next/image";
-import Link from "next/link";
-import { algoliaGetCollection, algoliaGetNFTs } from "@/lib/search";
-import { NftInfo, CollectionInfo } from "@silvana-one/api";
-import React, { useEffect, useState, useContext } from "react";
-import { SearchContext } from "@/context/search";
+
+import type { NftInfo, TransactionData } from "@silvana-one/api";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { AddressContext } from "@/context/address";
-import { getWalletInfo, connectWallet } from "@/lib/wallet";
-import TokenList from "@/components/home/TokenList";
-import { socials_item } from "@/data/socials";
-import { getTokenHolders, getUserTransactions } from "@/lib/api";
-import type { TokenHolder, TransactionData } from "@silvana-one/api";
-import { explorerTokenUrl, explorerAccountUrl } from "@/lib/chain";
-// import { Order } from "@/components/orderbook/OrderBook";
-import Banner from "./Banner";
-import UserProfile from "./UserProfile";
+import { useTokenDetails } from "@/context/details";
+import { getUserTransactions } from "@/lib/api";
+import { getChainId } from "@/lib/chain";
+import { algoliaGetUserNFTs } from "@/lib/search";
+import { MAX_COLLECTIONS_PER_TX_QUERY } from "@/lib/validation";
+import { getWalletInfo } from "@/lib/wallet";
 import UserNfts from "./UserNFTs";
-import { getNFTInfo } from "@/lib/api";
-const DEBUG = process.env.NEXT_PUBLIC_DEBUG === "true";
+import UserProfile from "./UserProfile";
 
-export function Socials({ i }: { i: number }) {
-  const elm = socials_item[i];
-  return (
-    <div key={i} className="group rtl:ml-4 rtl:mr-0">
-      <svg
-        aria-hidden="true"
-        focusable="false"
-        data-prefix="fab"
-        data-icon={elm.icon}
-        className="h-12 w-12 fill-jacarta-300 group-hover:fill-accent dark:group-hover:fill-white"
-        role="img"
-        xmlns="http://www.w3.org/2000/svg"
-        viewBox={elm.icon == "discord" ? "0 0 640 512" : "0 0 512 512"}
-      >
-        <path d={elm.svgPath}></path>
-      </svg>
-    </div>
-  );
-}
-
-interface ItemDetailsProps {
+interface UserDetailsProps {
   userAddress: string;
+  initialNfts?: NftInfo[];
+  initialTruncated?: boolean;
+  initialError?: string;
 }
 
-export default function UserDetails({ userAddress }: ItemDetailsProps) {
+export default function UserDetails({
+  userAddress,
+  initialNfts,
+  initialTruncated = false,
+  initialError,
+}: UserDetailsProps) {
   const { state, dispatch } = useTokenDetails();
-  const { search } = useContext(SearchContext);
   const { address, setAddress } = useContext(AddressContext);
-  const userDetails = state.users[userAddress] || {};
-  const avatar = userDetails.avatar;
-  const nfts = userDetails.nfts;
-  const fetchedNfts = userDetails.nfts
-    ?.map((nft) => state.nfts[nft.collectionAddress]?.[nft.tokenAddress]?.info)
-    .filter((nft) => nft !== undefined);
-  const transactions = userDetails.transactions;
-  const avatarNft =
-    avatar?.collectionAddress && avatar?.tokenAddress
-      ? state.nfts[avatar?.collectionAddress]?.[avatar?.tokenAddress]
-      : undefined;
-  const avatarCollection = avatar?.collectionAddress
-    ? state.collections[avatar?.collectionAddress]
-    : undefined;
 
-  const setAvatar = (avatar: {
-    collectionAddress: string;
-    tokenAddress: string;
-  }) =>
-    dispatch({
-      type: "SET_USER_AVATAR",
-      payload: { userAddress, avatar },
-    });
+  const userDetails = state.users[userAddress];
+  const cachedNftRefs = userDetails?.nfts;
+  const transactions = userDetails?.transactions;
 
-  const addNFTS = (
-    nfts: { collectionAddress: string; tokenAddress: string }[]
-  ) => dispatch({ type: "SET_USER_NFTS", payload: { userAddress, nfts } });
+  const [nftsLoaded, setNftsLoaded] = useState(
+    Boolean(
+      initialNfts !== undefined ||
+        cachedNftRefs !== undefined ||
+        initialError !== undefined
+    )
+  );
+  const [nftsError, setNftsError] = useState<string | undefined>(
+    cachedNftRefs !== undefined ? undefined : initialError
+  );
+  const [nftsTruncated, setNftsTruncated] = useState(initialTruncated);
+  const [nftsRetryTick, setNftsRetryTick] = useState(0);
+  const hasCachedNftsRef = useRef(cachedNftRefs !== undefined);
+  hasCachedNftsRef.current = cachedNftRefs !== undefined;
+  const lastFetchedRetryTickRef = useRef(-1);
+  const [txsLoading, setTxsLoading] = useState(false);
+  const [txsError, setTxsError] = useState<string | undefined>(undefined);
+  const [txsWarning, setTxsWarning] = useState<string | undefined>(undefined);
+  const [txsRetryTick, setTxsRetryTick] = useState(0);
 
-  const addTransactions = (transactions: TransactionData[]) =>
-    dispatch({
-      type: "ADD_USER_TRANSACTIONS",
-      payload: { userAddress, transactions },
-    });
+  const setUserNfts = useCallback(
+    (refs: { collectionAddress: string; tokenAddress: string }[]) =>
+      dispatch({ type: "SET_USER_NFTS", payload: { userAddress, nfts: refs } }),
+    [dispatch, userAddress]
+  );
 
-  const setItem = (info: NftInfo) =>
-    dispatch({
-      type: "SET_NFT_INFO",
-      payload: {
-        collectionAddress: info.collectionAddress,
-        tokenAddress: info.tokenAddress,
-        info,
-      },
-    });
+  const setItem = useCallback(
+    (info: NftInfo) =>
+      dispatch({
+        type: "SET_NFT_INFO",
+        payload: {
+          collectionAddress: info.collectionAddress,
+          tokenAddress: info.tokenAddress,
+          info,
+        },
+      }),
+    [dispatch]
+  );
 
-  const setCollection = (info: CollectionInfo) =>
-    dispatch({
-      type: "SET_COLLECTION_INFO",
-      payload: { collectionAddress: info.collectionAddress, info },
-    });
+  const setAvatar = useCallback(
+    (avatar: { collectionAddress: string; tokenAddress: string }) =>
+      dispatch({ type: "SET_USER_AVATAR", payload: { userAddress, avatar } }),
+    [dispatch, userAddress]
+  );
 
+  const setTransactions = useCallback(
+    (txs: TransactionData[]) =>
+      dispatch({
+        type: "SET_USER_TRANSACTIONS",
+        payload: { userAddress, transactions: txs },
+      }),
+    [dispatch, userAddress]
+  );
+
+  // Seed context from SSR initialNfts if provided
   useEffect(() => {
-    if (DEBUG) console.log("user", { userAddress, address });
-    const fetchItem = async () => {
-      if (userAddress && !nfts) {
-        const nfts = await algoliaGetNFTs({ ownedByAddress: userAddress });
-        if (nfts?.hits && Array.isArray(nfts.hits) && nfts.hits.length > 0) {
-          const userNfts = nfts.hits.map((nft) => ({
-            collectionAddress: nft.collectionAddress,
-            tokenAddress: nft.tokenAddress,
-          }));
-          addNFTS(userNfts);
-          for (const nft of nfts.hits) {
-            setItem(nft);
-          }
-          if (DEBUG) console.log("nfts", nfts);
-          if (nfts.hits.length > 0) {
-            const nft = nfts.hits[0];
-            setAvatar({
-              collectionAddress: nft.collectionAddress,
-              tokenAddress: nft.tokenAddress,
-            });
-          }
-        }
-      }
-    };
-    fetchItem();
-  }, [userAddress]);
-
-  useEffect(() => {
-    const fetchItem = async () => {
-      let userAddress = address;
-      if (!userAddress) {
-        if (DEBUG) console.log("getting wallet info");
-        userAddress = (await getWalletInfo()).address;
-        if (userAddress) setAddress(userAddress);
-      }
-      if (DEBUG) console.log("userAddress", userAddress);
-    };
-    fetchItem();
-  }, [userAddress]);
-
-  useEffect(() => {
-    if (userAddress && avatar && !avatarNft) {
-      const fetchItem = async () => {
-        const nft = await getNFTInfo({
-          collectionAddress: avatar.collectionAddress,
-          nftAddress: avatar.tokenAddress,
-        });
-        if (nft.success && nft.info && nft.info.nft && nft.info.collection) {
-          setCollection(nft.info.collection);
-          setItem(nft.info.nft);
-        }
-      };
-      fetchItem();
+    if (initialNfts === undefined || cachedNftRefs !== undefined) return;
+    const refs = initialNfts.map((nft) => ({
+      collectionAddress: nft.collectionAddress,
+      tokenAddress: nft.tokenAddress,
+    }));
+    setUserNfts(refs);
+    for (const nft of initialNfts) {
+      setItem(nft);
     }
-  }, [userAddress, nfts]);
+    const first = initialNfts[0];
+    if (first) {
+      setAvatar({
+        collectionAddress: first.collectionAddress,
+        tokenAddress: first.tokenAddress,
+      });
+    }
+    setNftsLoaded(true);
+  }, [initialNfts, cachedNftRefs, setUserNfts, setItem, setAvatar]);
 
+  // Fetch user's NFTs on client if not preloaded (never loop on Retry or poison cache with [] on error)
   useEffect(() => {
-    const fetchTransactions = async () => {
-      if (userAddress && nfts && nfts.length > 0) {
-        console.time("fetchTransactions");
-        const collectionAddresses = nfts.map((nft) => nft.collectionAddress);
-        const uniqueCollectionAddresses = [...new Set(collectionAddresses)];
-        const txPromises: Promise<
-          | {
-              success: true;
-              transactions: TransactionData[];
-            }
-          | {
-              success: false;
-              error?: string;
-            }
-        >[] = [];
-        for (const collectionAddress of uniqueCollectionAddresses) {
-          const txPromise = getUserTransactions({
-            userAddress,
-            collectionAddresses: [collectionAddress],
-          });
-          txPromises.push(txPromise);
-        }
-        for (const txPromise of txPromises) {
-          const txData = await txPromise;
-          if (txData.success) {
-            addTransactions(txData.transactions);
-          }
-        }
-        console.timeEnd("fetchTransactions");
+    if (!userAddress) return;
+    if (
+      nftsRetryTick === 0 &&
+      (initialNfts !== undefined ||
+        hasCachedNftsRef.current ||
+        initialError !== undefined)
+    ) {
+      return;
+    }
+    if (nftsRetryTick > 0 && lastFetchedRetryTickRef.current === nftsRetryTick) {
+      return;
+    }
+    const prevHandledTick = lastFetchedRetryTickRef.current;
+    lastFetchedRetryTickRef.current = nftsRetryTick;
+
+    let cancelled = false;
+    let completed = false;
+    setNftsLoaded(false);
+    setNftsError(undefined);
+
+    void (async () => {
+      const res = await algoliaGetUserNFTs({ userAddress });
+      if (cancelled) return;
+      completed = true;
+      if (!res.ok) {
+        setNftsError(res.error || "Could not load user NFTs.");
+        setNftsLoaded(true);
+        return;
+      }
+      setNftsTruncated(Boolean(res.truncated));
+      setUserNfts(
+        res.items.map((nft) => ({
+          collectionAddress: nft.collectionAddress,
+          tokenAddress: nft.tokenAddress,
+        }))
+      );
+      for (const nft of res.items) {
+        setItem(nft);
+      }
+      const firstHit = res.items[0];
+      if (firstHit) {
+        setAvatar({
+          collectionAddress: firstHit.collectionAddress,
+          tokenAddress: firstHit.tokenAddress,
+        });
+      }
+      setNftsLoaded(true);
+    })();
+
+    return () => {
+      cancelled = true;
+      if (!completed) {
+        lastFetchedRetryTickRef.current = prevHandledTick;
       }
     };
-    fetchTransactions();
-  }, [userAddress, nfts]);
+  }, [
+    userAddress,
+    initialNfts,
+    initialError,
+    nftsRetryTick,
+    setUserNfts,
+    setItem,
+    setAvatar,
+  ]);
 
-  if (DEBUG) console.log("user transactions", transactions?.length);
+  // Sync wallet address silently if on active chain
+  useEffect(() => {
+    if (address) return;
+    let cancelled = false;
+    const expectedChain = getChainId();
+    void (async () => {
+      const info = await getWalletInfo();
+      if (!cancelled && info.address && info.network === expectedChain) {
+        setAddress(info.address);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [address, setAddress]);
+
+  const resolvedNfts = useMemo(() => {
+    if (cachedNftRefs) {
+      return cachedNftRefs
+        .map(
+          (ref) => state.nfts[ref.collectionAddress]?.[ref.tokenAddress]?.info
+        )
+        .filter((nft): nft is NftInfo => nft !== undefined);
+    }
+    return initialNfts ?? [];
+  }, [cachedNftRefs, state.nfts, initialNfts]);
+
+  const collectionAddressesKey = useMemo(
+    () =>
+      Array.from(new Set(resolvedNfts.map((nft) => nft.collectionAddress)))
+        .sort()
+        .join(","),
+    [resolvedNfts]
+  );
+
+  // Batch user transaction lookups sequentially in bounded chunks of MAX_COLLECTIONS_PER_TX_QUERY (20)
+  useEffect(() => {
+    if (!userAddress || !nftsLoaded || nftsError || txsRetryTick < 0) return;
+    const addresses = collectionAddressesKey
+      ? collectionAddressesKey.split(",")
+      : [];
+    if (addresses.length === 0) {
+      setTransactions([]);
+      setTxsLoading(false);
+      setTxsError(undefined);
+      setTxsWarning(undefined);
+      return;
+    }
+
+    let cancelled = false;
+    setTxsLoading(true);
+    setTxsError(undefined);
+    setTxsWarning(undefined);
+
+    void (async () => {
+      const chunks: string[][] = [];
+      for (let i = 0; i < addresses.length; i += MAX_COLLECTIONS_PER_TX_QUERY) {
+        chunks.push(addresses.slice(i, i + MAX_COLLECTIONS_PER_TX_QUERY));
+      }
+
+      const byHash = new Map<string, TransactionData>();
+      let firstError: string | undefined;
+      let partialWarning: string | undefined;
+      let anySucceeded = false;
+
+      for (const collectionAddresses of chunks) {
+        const res = await getUserTransactions({
+          userAddress,
+          collectionAddresses,
+        });
+        if (cancelled) return;
+        if (res.success) {
+          anySucceeded = true;
+          for (const tx of res.transactions) {
+            byHash.set(tx.hash, tx);
+          }
+          if (res.partialError && !partialWarning) {
+            partialWarning = res.partialError;
+          }
+        } else if (!firstError) {
+          firstError = res.error;
+        }
+      }
+
+      const merged = Array.from(byHash.values()).sort(
+        (a, b) => b.timestamp - a.timestamp
+      );
+      setTransactions(merged);
+
+      if (!anySucceeded && firstError) {
+        setTxsError(firstError);
+      } else if (firstError || partialWarning) {
+        setTxsWarning(
+          partialWarning ??
+            "Some collection transactions could not be loaded right now."
+        );
+      }
+      setTxsLoading(false);
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    userAddress,
+    nftsLoaded,
+    nftsError,
+    collectionAddressesKey,
+    txsRetryTick,
+    setTransactions,
+  ]);
+
+  const sortedTransactions = useMemo(
+    () => [...(transactions ?? [])].sort((a, b) => b.timestamp - a.timestamp),
+    [transactions]
+  );
+
+  const avatarNft = resolvedNfts[0];
 
   return (
-    <div className="relative py-28">
-      {/* {avatarCollection?.info?.banner && (
-        <Banner image={avatarCollection.info?.banner} />
-      )} */}
-      <UserProfile item={avatarNft?.info} userAddress={userAddress} />
+    <div className="relative pt-16 sm:pt-24">
+      <UserProfile item={avatarNft} userAddress={userAddress} />
       <UserNfts
-        items={fetchedNfts ?? []}
-        transactions={
-          fetchedNfts
-            ? transactions?.sort((a, b) => b.timestamp - a.timestamp)
-            : []
-        }
+        items={resolvedNfts}
+        itemsLoading={!nftsLoaded}
+        itemsError={nftsError}
+        itemsTruncated={nftsTruncated}
+        onRetryItems={() => setNftsRetryTick((t) => t + 1)}
+        transactions={sortedTransactions}
+        transactionsLoading={txsLoading}
+        transactionsError={txsError}
+        transactionsWarning={txsWarning}
+        onRetryTransactions={() => setTxsRetryTick((t) => t + 1)}
       />
     </div>
   );

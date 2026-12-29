@@ -1,331 +1,784 @@
 "use client";
+
+import type { ReactNode } from "react";
 import {
-  UpdateTimelineItemFunction,
-  GroupId,
-  LineId,
-  messages,
-} from "./messages";
-import {
+  getNFTInfo,
   getResult,
   getTransactionStatus,
   sendTransaction,
-  getNFTInfo,
 } from "@/lib/api";
-import { TokenAction } from "@/lib/token";
-// import { verifyFungibleTokenState } from "@/tokens/lib/verify";
-import { sleep } from "@/lib/sleep";
-import { debug } from "@/lib/debug";
 import {
-  getChain,
-  explorerTokenUrl,
-  explorerTransactionUrl,
-  explorerAccountUrl,
-} from "@/lib/chain";
+  LOST_OUTCOME_WARNING,
+  extractBackendErrorMessage,
+  formatRejectedTxMessage,
+  inspectProverJobItem,
+} from "@/lib/api-errors";
+import { explorerAccountUrl, explorerTransactionUrl } from "@/lib/chain";
 import { log } from "@/lib/log";
-const chain = getChain();
-const DEBUG = debug();
+import { sleep } from "@/lib/sleep";
+import type { TokenAction } from "@/lib/token";
+import {
+  type GroupId,
+  type UpdateTimelineItemFunction,
+  messages,
+} from "./messages";
+
+const PROVE_WAIT_MS = 15 * 60 * 1000;
+const SEND_RETRY_WINDOW_MS = 30 * 60 * 1000;
+const TX_INCLUSION_TIMEOUT_MS = 60 * 60 * 1000;
+const REJECTED_TX_VERIFY_MS = 2 * 60 * 1000;
+
+export type ProveWaitOutcome =
+  | { status: "applied" }
+  | { status: "failed"; error: string }
+  | { status: "still_waiting"; jobId: string }
+  | {
+      status: "unknown_outcome";
+      error: string;
+      jobId?: string;
+      txHash?: string;
+    };
+
+export function renderUnknownOutcomeNotice(params: {
+  message: string;
+  senderAddress?: string;
+  txHash?: string;
+}): ReactNode {
+  const { message, senderAddress, txHash } = params;
+  return (
+    <span>
+      {message}
+      {txHash ? (
+        <>
+          {" "}
+          <a
+            href={`${explorerTransactionUrl()}${encodeURIComponent(txHash)}`}
+            className="text-accent underline hover:opacity-80 dark:text-accent-light"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            View transaction on Minascan
+          </a>
+        </>
+      ) : null}
+      {senderAddress ? (
+        <>
+          {" "}
+          <a
+            href={`${explorerAccountUrl()}${encodeURIComponent(senderAddress)}`}
+            className="text-accent underline hover:opacity-80 dark:text-accent-light"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            Check your account on Minascan
+          </a>
+        </>
+      ) : null}
+    </span>
+  );
+}
+
+async function safeGetResult(jobId: string) {
+  try {
+    return await getResult(jobId);
+  } catch {
+    return {
+      success: false as const,
+      error: "Could not reach the server to check proof status.",
+      recoveryAction: "retry_same_status" as const,
+    };
+  }
+}
+
+async function safeSendTransaction(transaction: string) {
+  try {
+    return await sendTransaction(transaction);
+  } catch {
+    return {
+      success: false as const,
+      error: "Network error while broadcasting transaction.",
+      recoveryAction: "retry_same_proved_tx" as const,
+    };
+  }
+}
+
+async function safeGetTransactionStatus(hash: string) {
+  try {
+    return await getTransactionStatus(hash);
+  } catch {
+    return {
+      success: false as const,
+      error: "Could not reach the server to check transaction status.",
+      recoveryAction: "retry_same_status" as const,
+    };
+  }
+}
 
 export async function waitForProveJob(params: {
   jobId: string;
   groupId: string;
   updateTimelineItem: UpdateTimelineItemFunction;
   type: TokenAction | "launch";
-  //tokenAddress: string;
-}): Promise<boolean> {
-  const { jobId, groupId, updateTimelineItem, type } = params;
-  // if (type === "mint" && !address) {
-  //   log.error("waitForProveJob: Address is required for minting", {
-  //     address,
-  //   });
-  //   throw new Error("Address is required for minting");
-  // }
+  senderAddress?: string;
+  knownTxHash?: string;
+  onTxHash?: (hash: string) => void;
+  rejectedVerifyWindowMs?: number;
+  isCancelled?: () => boolean;
+}): Promise<ProveWaitOutcome> {
+  const {
+    jobId,
+    groupId,
+    updateTimelineItem,
+    type,
+    senderAddress,
+    knownTxHash,
+    onTxHash,
+    rejectedVerifyWindowMs = REJECTED_TX_VERIFY_MS,
+    isCancelled,
+  } = params;
 
-  if (DEBUG)
-    console.log("waitForProveJob: waiting for job to finish", { jobId });
+  const startedAt = Date.now();
+  if (isCancelled?.()) {
+    return { status: "still_waiting", jobId };
+  }
+  let result = await safeGetResult(jobId);
+  if (isCancelled?.()) {
+    return { status: "still_waiting", jobId };
+  }
+  let jobStatus =
+    result.success && result.results?.jobStatus
+      ? result.results.jobStatus
+      : "unknown";
 
-  await sleep(10000);
-  let result = await getResult(jobId);
-  let jobStatus = (result?.success && result?.results?.jobStatus) ?? "unknown";
-  if (DEBUG) console.log("waitForProveJob: job status", { jobStatus, result });
   while (
     jobStatus !== "finished" &&
     jobStatus !== "used" &&
     jobStatus !== "failed"
   ) {
-    await sleep(10000);
-    result = await getResult(jobId);
-    jobStatus = (result?.success && result?.results?.jobStatus) ?? "unknown";
-    if (DEBUG)
-      console.log("waitForProveJob: job status: retry", { jobStatus, result });
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
+    if (Date.now() - startedAt >= PROVE_WAIT_MS) {
+      // C6: Do NOT mark failed after 15 minutes; let user check the same jobId again.
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txProved",
+          content: (
+            <span>
+              This takes longer than usual. The transaction may still be sent.
+              Job ID: <span className="font-mono">{jobId}</span>.
+              {senderAddress ? (
+                <>
+                  {" "}
+                  <a
+                    href={`${explorerAccountUrl()}${encodeURIComponent(senderAddress)}`}
+                    className="text-accent underline hover:opacity-80 dark:text-accent-light"
+                    target="_blank"
+                    rel="noopener noreferrer"
+                  >
+                    Check your account on Minascan
+                  </a>
+                </>
+              ) : null}
+            </span>
+          ),
+          status: "warning",
+        },
+      });
+      return { status: "still_waiting", jobId };
+    }
+    await sleep(10_000);
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
+    result = await safeGetResult(jobId);
+    jobStatus =
+      result.success && result.results?.jobStatus
+        ? result.results.jobStatus
+        : "unknown";
   }
 
-  if (
-    jobStatus === "failed" ||
-    result.success === false ||
-    !result?.results ||
-    (result?.results?.results?.[0]?.tx === undefined &&
-      result?.results?.results?.[0]?.hash === undefined)
-  ) {
+  if (!result.success || !result.results) {
     updateTimelineItem({
       groupId,
       update: {
         lineId: "txProved",
-        content: "Failed to prove transaction",
-        status: "error",
+        content: renderUnknownOutcomeNotice({
+          message: LOST_OUTCOME_WARNING,
+          senderAddress,
+          txHash: knownTxHash,
+        }),
+        status: "warning",
       },
     });
-    log.error("waitForProveJob: Transaction prove job failed", {
-      result,
-    });
-    return false;
+    log.error("prove_job_result_missing", { message: LOST_OUTCOME_WARNING });
+    return {
+      status: "unknown_outcome",
+      error: LOST_OUTCOME_WARNING,
+      jobId,
+      ...(knownTxHash ? { txHash: knownTxHash } : {}),
+    };
   }
 
-  const txSuccessMsg = (
-    <>
-      Transaction is{" "}
-      <a
-        href={`https://silvascan.io/testnet/agent-job/${jobId}`}
-        className="text-accent hover:underline"
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        proved
-      </a>
-    </>
-  );
+  const jobItems = result.results.results ?? [];
 
+  if (jobStatus === "failed") {
+    const itemsWithHash = jobItems.filter((item) => Boolean(item?.hash?.trim()));
+    if (itemsWithHash.length === 0) {
+      const errorMsg = extractBackendErrorMessage(
+        result.results.error ?? jobItems[0]?.error,
+        "Transaction proof job failed on the prover."
+      );
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txProved",
+          content: errorMsg,
+          status: "error",
+        },
+      });
+      log.error("prove_job_failed", { message: errorMsg });
+      return { status: "failed", error: errorMsg };
+    }
+
+    // D1 + A3 + H4: A hash already exists on a "failed" job -> update txProved out of "waiting"
+    // and route through inspectProverJobItem so rejected items check briefly with their reason.
+    if (itemsWithHash.length === 1 && itemsWithHash[0]) {
+      const singleItem = itemsWithHash[0];
+      const decision = inspectProverJobItem(singleItem, result.results.error);
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txProved",
+          content:
+            decision.kind === "broadcast_rejected"
+              ? "Transaction is proved"
+              : "Proof job reported an error after producing a transaction hash; checking on-chain status.",
+          status: decision.kind === "broadcast_rejected" ? "success" : "warning",
+        },
+      });
+      if (decision.kind === "broadcast_rejected") {
+        if (decision.hash) {
+          onTxHash?.(decision.hash);
+        }
+        const rejectedOutcome = await waitForRejectedMinaTx({
+          reason: decision.reason,
+          hash: decision.hash,
+          groupId,
+          lineId: "",
+          updateTimelineItem,
+          senderAddress,
+          jobId,
+          verifyWindowMs: rejectedVerifyWindowMs,
+          isCancelled,
+        });
+        if (rejectedOutcome.status === "applied") {
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: "minted",
+              content: "Transaction confirmed on Mina.",
+              status: "success",
+            },
+          });
+        }
+        return rejectedOutcome;
+      }
+      const singleHash = singleItem.hash?.trim() ?? "";
+      onTxHash?.(singleHash);
+      const txOutcome = await waitForMinaTx({
+        hash: singleHash,
+        groupId,
+        lineId: "",
+        updateTimelineItem,
+        type,
+        senderAddress,
+        jobId,
+        isCancelled,
+      });
+      if (txOutcome.status === "applied") {
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: "txProved",
+            content: "Transaction is proved",
+            status: "success",
+          },
+        });
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: "minted",
+            content: "Transaction confirmed on Mina.",
+            status: "success",
+          },
+        });
+      }
+      return txOutcome;
+    }
+
+    const firstHash = itemsWithHash[0]?.hash?.trim();
+    updateTimelineItem({
+      groupId,
+      update: {
+        lineId: "txProved",
+        content: renderUnknownOutcomeNotice({
+          message: LOST_OUTCOME_WARNING,
+          senderAddress,
+          txHash: firstHash,
+        }),
+        status: "warning",
+      },
+    });
+    log.error("prove_job_failed_after_broadcast", {
+      message: LOST_OUTCOME_WARNING,
+    });
+    return {
+      status: "unknown_outcome",
+      error: LOST_OUTCOME_WARNING,
+      jobId,
+      ...(firstHash ? { txHash: firstHash } : {}),
+    };
+  }
+
+  // jobStatus is "finished" or "used": missing payload/hash is ambiguous, never a safe fresh retry
+  const hasAnyValidItem = jobItems.some(
+    (item) => item?.tx !== undefined || item?.hash !== undefined
+  );
+  if (!hasAnyValidItem) {
+    const notice =
+      "The proof job finished without returning a transaction hash. The transaction may still go through. Please check your account before starting a new transaction.";
+    updateTimelineItem({
+      groupId,
+      update: {
+        lineId: "txProved",
+        content: renderUnknownOutcomeNotice({
+          message: notice,
+          senderAddress,
+          txHash: knownTxHash,
+        }),
+        status: "warning",
+      },
+    });
+    log.error("prove_job_missing_payload", { message: notice });
+    return {
+      status: "unknown_outcome",
+      error: notice,
+      jobId,
+      ...(knownTxHash ? { txHash: knownTxHash } : {}),
+    };
+  }
+
+  // Plain text job ID without retired third-party explorer link
   updateTimelineItem({
     groupId,
     update: {
       lineId: "txProved",
-      content: txSuccessMsg,
+      content: "Transaction is proved",
       status: "success",
     },
   });
 
-  const includedPromises: any[] = [];
-  const length = result?.results?.results?.length ?? 0;
-  for (let i = 0; i < length; i++) {
-    const txResult = result?.results?.results?.[i];
-    const transaction = txResult.tx;
-    const hash = txResult.hash;
-    const lineId = length > 1 ? ` ${i + 1}` : "";
-    if (hash) {
+  const includedPromises: Promise<ProveWaitOutcome>[] = [];
+
+  for (let i = 0; i < jobItems.length; i += 1) {
+    const txResult = jobItems[i];
+    if (!txResult) continue;
+    const lineSuffix = jobItems.length > 1 ? ` ${i + 1}` : "";
+    const decision = inspectProverJobItem(txResult, result.results.error);
+
+    if (decision.kind === "broadcast_rejected") {
+      if (decision.hash) {
+        onTxHash?.(decision.hash);
+      }
       includedPromises.push(
-        waitForMinaTx({
-          hash: hash,
+        waitForRejectedMinaTx({
+          reason: decision.reason,
+          hash: decision.hash,
           groupId,
-          lineId,
+          lineId: lineSuffix,
           updateTimelineItem,
-          type,
+          senderAddress,
+          jobId,
+          verifyWindowMs: rejectedVerifyWindowMs,
+          isCancelled,
         })
       );
-    } else {
-      const msg = messages.txSent;
-      msg.lineId = "txSent" + lineId;
+      continue;
+    }
+
+    if (decision.kind === "already_broadcast") {
+      onTxHash?.(decision.hash);
+      includedPromises.push(
+        waitForMinaTx({
+          hash: decision.hash,
+          groupId,
+          lineId: lineSuffix,
+          updateTimelineItem,
+          type,
+          senderAddress,
+          jobId,
+          isCancelled,
+        })
+      );
+      continue;
+    }
+
+    // H2: If a client-broadcast hash is already known from a resumed launch, poll its on-chain status directly
+    // instead of re-invoking sendTransaction(tx).
+    if (decision.kind === "needs_client_send" && knownTxHash && jobItems.length === 1) {
+      onTxHash?.(knownTxHash);
+      includedPromises.push(
+        waitForMinaTx({
+          hash: knownTxHash,
+          groupId,
+          lineId: lineSuffix,
+          updateTimelineItem,
+          type,
+          senderAddress,
+          jobId,
+          isCancelled,
+        })
+      );
+      continue;
+    }
+
+    updateTimelineItem({
+      groupId,
+      update: {
+        ...messages.txSent,
+        lineId: `txSent${lineSuffix}`,
+      },
+    });
+
+    if (decision.kind === "missing_payload") {
+      const notice =
+        "Prover finished without returning a transaction payload or hash. Please check your account before starting a new transaction.";
       updateTimelineItem({
         groupId,
-        update: msg,
+        update: {
+          lineId: `txSent${lineSuffix}`,
+          content: renderUnknownOutcomeNotice({
+            message: notice,
+            senderAddress,
+          }),
+          status: "warning",
+        },
       });
+      includedPromises.push(
+        Promise.resolve({ status: "unknown_outcome", error: notice, jobId })
+      );
+      continue;
+    }
 
-      if (!transaction) {
-        log.error("waitForProveJob: Transaction is undefined");
-        return false;
-      }
+    const transaction = decision.tx;
+    includedPromises.push(
+      (async (): Promise<ProveWaitOutcome> => {
+        if (isCancelled?.()) {
+          return { status: "still_waiting", jobId };
+        }
+        const sendStart = Date.now();
+        let sendResult = await safeSendTransaction(transaction);
+        let attempt = 1;
 
-      const start = Date.now();
-      let sendResult = await sendTransaction(transaction);
-      const TIMEOUT = 1000 * 60 * 30;
-      let attempt = 1;
-      while (
-        (sendResult.success === false || sendResult.reply.hash === undefined) &&
-        Date.now() - start < TIMEOUT
-      ) {
-        attempt++;
-        console.log(`Sending transaction (${attempt})...`, sendResult);
+        // D1: Only repeat sendTransaction with the exact same proved transaction on transient errors
+        while (
+          !isCancelled?.() &&
+          !sendResult.success &&
+          sendResult.recoveryAction === "retry_same_proved_tx" &&
+          Date.now() - sendStart < SEND_RETRY_WINDOW_MS &&
+          attempt < 10
+        ) {
+          attempt += 1;
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: `txSent${lineSuffix}`,
+              content: `${sendResult.error} Retrying the same proved transaction (attempt ${attempt})...`,
+              status: "waiting",
+            },
+          });
+          await sleep(5000 * Math.min(attempt, 6));
+          if (isCancelled?.()) {
+            return { status: "still_waiting", jobId };
+          }
+          sendResult = await safeSendTransaction(transaction);
+        }
+
+        if (isCancelled?.()) {
+          return { status: "still_waiting", jobId };
+        }
+
+        if (!sendResult.success) {
+          // D1: After user signing and proving (with sendTransaction: true), NEVER return
+          // status: "failed" on sendTransaction errors (e.g. HTTP 400 Invalid_nonce on retry
+          // after an earlier attempt already reached Mina), because that would unlock a fresh
+          // transaction with a new nonce. Always treat as unknown_outcome with Minascan link.
+          const isLostOutcome =
+            sendResult.recoveryAction === "retry_same_proved_tx" ||
+            sendResult.recoveryAction === "warn_unknown_outcome";
+          const contentText = isLostOutcome
+            ? LOST_OUTCOME_WARNING
+            : `${sendResult.error} ${LOST_OUTCOME_WARNING}`;
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: `txSent${lineSuffix}`,
+              content: renderUnknownOutcomeNotice({
+                message: contentText,
+                senderAddress,
+              }),
+              status: "warning",
+            },
+          });
+          log.error("send_tx_unknown_outcome", { message: contentText });
+          return { status: "unknown_outcome", error: contentText, jobId };
+        }
+
+        const sentHash = sendResult.reply.hash?.trim();
+        if (!sentHash) {
+          const backendMsg = extractBackendErrorMessage(
+            sendResult.reply.error,
+            "Transaction broadcast did not return a hash."
+          );
+          const combined = `${backendMsg} ${LOST_OUTCOME_WARNING}`;
+          updateTimelineItem({
+            groupId,
+            update: {
+              lineId: `txSent${lineSuffix}`,
+              content: renderUnknownOutcomeNotice({
+                message: combined,
+                senderAddress,
+              }),
+              status: "warning",
+            },
+          });
+          log.error("send_tx_missing_hash", { message: backendMsg });
+          return { status: "unknown_outcome", error: combined, jobId };
+        }
+
+        onTxHash?.(sentHash);
+        return waitForMinaTx({
+          hash: sentHash,
+          groupId,
+          lineId: lineSuffix,
+          updateTimelineItem,
+          type,
+          senderAddress,
+          jobId,
+          isCancelled,
+        });
+      })()
+    );
+  }
+
+  // H1: Await every item and reduce conservatively so a failed item never unlocks fresh retry
+  // while a sibling item is applied, pending, or unknown_outcome.
+  const outcomes = await Promise.all(includedPromises);
+  const stillWaiting = outcomes.find((o) => o.status === "still_waiting");
+  if (stillWaiting) return stillWaiting;
+
+  const unknownOutcome = outcomes.find((o) => o.status === "unknown_outcome");
+  if (unknownOutcome) return unknownOutcome;
+
+  const appliedCount = outcomes.filter((o) => o.status === "applied").length;
+  const failedOutcome = outcomes.find((o) => o.status === "failed");
+  if (failedOutcome) {
+    if (appliedCount > 0) {
+      const partialNotice = `One transaction failed (${failedOutcome.error}), while another transaction in this batch succeeded. ${LOST_OUTCOME_WARNING}`;
+      updateTimelineItem({
+        groupId,
+        update: {
+          lineId: "txIncluded",
+          content: renderUnknownOutcomeNotice({
+            message: partialNotice,
+            senderAddress,
+          }),
+          status: "warning",
+        },
+      });
+      return { status: "unknown_outcome", error: partialNotice, jobId };
+    }
+    return failedOutcome;
+  }
+
+  updateTimelineItem({
+    groupId,
+    update: {
+      lineId: "minted",
+      content: "Transaction confirmed on Mina.",
+      status: "success",
+    },
+  });
+  return { status: "applied" };
+}
+
+async function waitForRejectedMinaTx(params: {
+  reason: string;
+  hash?: string;
+  groupId: string;
+  lineId: string;
+  updateTimelineItem: UpdateTimelineItemFunction;
+  senderAddress?: string;
+  jobId: string;
+  verifyWindowMs: number;
+  isCancelled?: () => boolean;
+}): Promise<ProveWaitOutcome> {
+  const {
+    reason,
+    hash,
+    groupId,
+    lineId,
+    updateTimelineItem,
+    senderAddress,
+    jobId,
+    verifyWindowMs,
+    isCancelled,
+  } = params;
+
+  const baseMessage = formatRejectedTxMessage(reason, lineId);
+  const finalNotice = `${baseMessage} ${LOST_OUTCOME_WARNING}`;
+
+  if (!hash) {
+    updateTimelineItem({
+      groupId,
+      update: {
+        lineId: `txSent${lineId}`,
+        content: renderUnknownOutcomeNotice({
+          message: finalNotice,
+          senderAddress,
+        }),
+        status: "warning",
+      },
+    });
+    log.error("prove_job_tx_rejected", { message: baseMessage });
+    return {
+      status: "unknown_outcome",
+      error: finalNotice,
+      jobId,
+    };
+  }
+
+  updateTimelineItem({
+    groupId,
+    update: {
+      lineId: `txSent${lineId}`,
+      content: renderUnknownOutcomeNotice({
+        message: `${baseMessage} Checking on-chain status briefly...`,
+        senderAddress,
+        txHash: hash,
+      }),
+      status: "warning",
+    },
+  });
+
+  const encodedHash = encodeURIComponent(hash);
+  const start = Date.now();
+  const pollIntervalMs = 10_000;
+
+  while (true) {
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
+    const statusRes = await safeGetTransactionStatus(hash);
+    if (isCancelled?.()) {
+      return { status: "still_waiting", jobId };
+    }
+    if (statusRes.success) {
+      const txState = statusRes.status.status;
+      if (txState === "applied") {
         updateTimelineItem({
           groupId,
           update: {
-            lineId: "txSent" + lineId,
-            content: `Error: Unable to send transaction to ${chain}. ${
-              sendResult.success && sendResult?.reply?.status
-                ? "Received status: " + sendResult.reply.status + ". "
-                : ""
-            } Response: ${String(
-              (sendResult.success && sendResult?.reply?.error) ?? "error D4381"
-            )}. Retrying (attempt ${attempt})...`,
-            status: "waiting",
+            lineId: `txSent${lineId}`,
+            content: (
+              <>
+                Transaction{lineId} is{" "}
+                <a
+                  href={`${explorerTransactionUrl()}${encodedHash}`}
+                  className="text-accent hover:underline dark:text-accent-light"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  sent
+                </a>{" "}
+                (<span className="font-mono text-xs">{hash.slice(0, 14)}…</span>)
+              </>
+            ),
+            status: "success",
           },
         });
-        if (attempt % 5 === 0)
-          log.error(
-            "waitForProveJob: Failed to send transaction to blockchain",
-            {
-              sendResult,
-              attempt,
-              chain,
-            }
-          );
-        await sleep(5000 * attempt);
-        sendResult = await sendTransaction(transaction);
-      }
-      if (DEBUG)
-        console.log(
-          "Transaction sent:",
-          sendResult,
-          "in",
-          attempt,
-          "attempt after",
-          Date.now() - start,
-          "ms"
-        );
-      if (sendResult.success === false || sendResult.reply.hash === undefined) {
         updateTimelineItem({
           groupId,
           update: {
-            lineId: "txSent" + lineId,
-            content: `Failed to send transaction to Mina blockchain: ${
-              sendResult.success && sendResult?.reply?.status
-                ? "status: " + sendResult.reply.status + ", "
-                : ""
-            } ${String(
-              (sendResult.success && sendResult?.reply?.error) ?? "error D437"
-            )}`,
+            lineId: `txIncluded${lineId}`,
+            content: (
+              <>
+                Transaction{lineId} is{" "}
+                <a
+                  href={`${explorerTransactionUrl()}${encodedHash}`}
+                  className="text-accent hover:underline dark:text-accent-light"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >
+                  included
+                </a>{" "}
+                in the block
+              </>
+            ),
+            status: "success",
+          },
+        });
+        return { status: "applied" };
+      }
+
+      if (txState === "failed") {
+        const statusError = statusRes.status.error
+          ? extractBackendErrorMessage(statusRes.status.error, "")
+          : "";
+        const failReason = statusError
+          ? `Transaction${lineId} failed: ${statusError}`
+          : baseMessage;
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: `txSent${lineId}`,
+            content: failReason,
             status: "error",
           },
         });
-        log.error(
-          "waitForProveJob: Failed to send transaction to Mina blockchain",
-          {
-            sendResult,
-            attempt,
-            chain,
-          }
-        );
-        return false;
+        log.error("mina_tx_failed", { message: failReason });
+        return { status: "failed", error: failReason };
       }
-      includedPromises.push(
-        waitForMinaTx({
-          hash: sendResult.reply.hash,
-          groupId,
-          lineId,
-          updateTimelineItem,
-          type,
-        })
-      );
     }
-  }
 
-  // const txIncluded = await waitForMinaTx({
-  //   hash: sendResult.hash,
-  //   groupId,
-  //   updateTimelineItem,
-  //   type,
-  // });
-
-  for (const includedPromise of includedPromises) {
-    if (!(await includedPromise)) {
-      return false;
+    const elapsed = Date.now() - start;
+    if (elapsed >= verifyWindowMs) {
+      break;
     }
+    await sleep(Math.min(pollIntervalMs, verifyWindowMs - elapsed));
   }
 
-  if (type === "launch") {
-    return true;
-  }
-  //else {
-  // if (DEBUG) console.log("accounts before getBalances", accounts);
-  //   const updatedAccounts = await getBalances({ accounts, tokenAddress });
-  //   if (DEBUG) console.log("accounts after getBalances", updatedAccounts);
-  // const length = updatedAccounts.length;
-  // for (let i = 0; i < length; i++) {
-  //   const account = updatedAccounts[i];
-  //   if (account.balanceString)
-  //     updateTimelineItem({
-  //       groupId,
-  //       update: {
-  //         lineId: `balance${i === length - 1 ? "" : `-${i}`}`,
-  //         content: account.balanceString,
-  //         status: "success",
-  //       },
-  //     });
-  //   if (account.tokenBalanceString)
-  //     updateTimelineItem({
-  //       groupId,
-  //       update: {
-  //         lineId: `tokenBalance${i === length - 1 ? "" : `-${i}`}`,
-  //         content: account.tokenBalanceString,
-  //         status: "success",
-  //       },
-  //     });
-  //}
-  // const length = addresses?.length ?? 0;
-  // for (let i = 0; i < length; i++) {
-  //   if (DEBUG) console.log("checking addresses balances", addresses[i]);
-  //   const address = addresses[i];
-  //   if (!address) {
-  //     log.error("waitForProveJob: Address is required for minting", {
-  //       address,
-  //     });
-  //     throw new Error("Address is required for minting");
-  //   }
-  //   const start = Date.now();
-  //   const TIMEOUT = 1000 * 60 * 30;
-  //   let attempt = 1;
-  //   let balanceResult = await balance(
-  //     {
-  //       tokenAddress: tokenAddress,
-  //       address,
-  //     },
-  //     ""
-  //   );
-  //   while (
-  //     (balanceResult.status !== 200 || balanceResult.json.balance === null) &&
-  //     Date.now() - start < TIMEOUT
-  //   ) {
-  //     attempt++;
-  //     balanceResult = await balance(
-  //       {
-  //         tokenAddress: tokenAddress,
-  //         address,
-  //       },
-  //       ""
-  //     );
-  //     await sleep(5000 * attempt);
-  //   }
-  //   console.log(
-  //     "balanceResult",
-  //     balanceResult,
-  //     "received in ",
-  //     Date.now() - start,
-  //     "ms in attempt:",
-  //     attempt
-  //   );
-  //   if (balanceResult.status !== 200 || balanceResult.json.balance === null) {
-  //     updateTimelineItem({
-  //       groupId,
-  //       update: {
-  //         lineId: `mintBalance-${i}`,
-  //         content: "Failed to get token balance",
-  //         status: "error",
-  //       },
-  //     });
-  //     log.error("waitForProveJob: Failed to get token balance", {
-  //       balanceResult,
-  //     });
-  //     return false;
-  //   }
-  //   updateTimelineItem({
-  //     groupId,
-  //     update: {
-  //       lineId: `mintBalance${i === length - 1 ? "" : `-${i}`}`,
-  //       content: `Token balance of ${address} is ${
-  //         balanceResult.json.balance / 1_000_000_000
-  //       }`,
-  //       status: "success",
-  //     },
-  //   });
-  // }
-  return true;
+  updateTimelineItem({
+    groupId,
+    update: {
+      lineId: `txSent${lineId}`,
+      content: renderUnknownOutcomeNotice({
+        message: finalNotice,
+        senderAddress,
+        txHash: hash,
+      }),
+      status: "warning",
+    },
+  });
+  log.error("prove_job_tx_rejected", { message: baseMessage });
+  return {
+    status: "unknown_outcome",
+    error: finalNotice,
+    jobId,
+    txHash: hash,
+  };
 }
 
 export async function waitForMinaTx(params: {
@@ -334,117 +787,145 @@ export async function waitForMinaTx(params: {
   lineId: string;
   updateTimelineItem: UpdateTimelineItemFunction;
   type: TokenAction | "launch";
-}): Promise<boolean> {
-  const { hash, groupId, lineId, updateTimelineItem, type } = params;
+  senderAddress?: string;
+  jobId?: string;
+  isCancelled?: () => boolean;
+}): Promise<ProveWaitOutcome> {
+  const {
+    hash,
+    groupId,
+    lineId,
+    updateTimelineItem,
+    senderAddress,
+    jobId,
+    isCancelled,
+  } = params;
+  const encodedHash = encodeURIComponent(hash);
+
   const txSentMsg = (
     <>
       Transaction{lineId} is{" "}
       <a
-        href={`${explorerTransactionUrl()}${hash}`}
-        className="text-accent hover:underline"
+        href={`${explorerTransactionUrl()}${encodedHash}`}
+        className="text-accent hover:underline dark:text-accent-light"
         target="_blank"
         rel="noopener noreferrer"
       >
         sent
-      </a>
+      </a>{" "}
+      (<span className="font-mono text-xs">{hash.slice(0, 14)}…</span>)
     </>
   );
 
   updateTimelineItem({
     groupId,
     update: {
-      lineId: "txSent" + lineId,
+      lineId: `txSent${lineId}`,
       content: txSentMsg,
       status: "success",
     },
   });
-  const msg = messages.txIncluded;
-  msg.lineId = "txIncluded" + lineId;
+
   updateTimelineItem({
     groupId,
-    update: msg,
+    update: {
+      ...messages.txIncluded,
+      lineId: `txIncluded${lineId}`,
+    },
   });
 
-  let delay = 10000;
-  let status = await getTransactionStatus(hash);
-  let ok = status.success && status?.status?.status === "applied";
-  let count = 0;
-  const TIMEOUT = 1000 * 60 * 60;
+  let delay = 10_000;
   const start = Date.now();
-  if (DEBUG)
-    console.log("Waiting for Mina transaction to be mined...", { hash, ok });
-  while (!ok && Date.now() - start < TIMEOUT) {
-    await sleep(delay);
-    status = await getTransactionStatus(hash);
-    ok = status.success && status?.status?.status === "applied";
-    count++;
-    if (status.success && status?.status?.error) {
-      delay += 5000;
-      console.error("Mina tx status error", status.status.error);
-      console.log(`Retrying in ${delay / 1000} seconds...`);
-    }
-  }
-  if (DEBUG) console.log("Final tx status", { ok, hash, count });
-  if (!ok) {
-    updateTimelineItem({
-      groupId,
-      update: {
-        lineId: "txIncluded" + lineId,
-        content: `Transaction${lineId} is not included in the block`,
-        status: "error",
-      },
-    });
-    log.error("waitForProveJob: Transaction is not included in the block", {
-      hash,
-    });
-    return false;
-  }
-  const successSentMsg = (
-    <>
-      Transaction{lineId} is{" "}
-      <a
-        href={`${explorerTransactionUrl()}${hash}`}
-        className="text-accent hover:underline"
-        target="_blank"
-        rel="noopener noreferrer"
-      >
-        included
-      </a>{" "}
-      in the block
-    </>
-  );
 
+  while (Date.now() - start < TX_INCLUSION_TIMEOUT_MS) {
+    if (isCancelled?.()) {
+      return jobId
+        ? { status: "still_waiting", jobId }
+        : { status: "unknown_outcome", error: LOST_OUTCOME_WARNING, txHash: hash };
+    }
+    const statusRes = await safeGetTransactionStatus(hash);
+    if (isCancelled?.()) {
+      return jobId
+        ? { status: "still_waiting", jobId }
+        : { status: "unknown_outcome", error: LOST_OUTCOME_WARNING, txHash: hash };
+    }
+    if (statusRes.success) {
+      const txState = statusRes.status.status;
+      if (txState === "applied") {
+        const successSentMsg = (
+          <>
+            Transaction{lineId} is{" "}
+            <a
+              href={`${explorerTransactionUrl()}${encodedHash}`}
+              className="text-accent hover:underline dark:text-accent-light"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              included
+            </a>{" "}
+            in the block
+          </>
+        );
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: `txIncluded${lineId}`,
+            content: successSentMsg,
+            status: "success",
+          },
+        });
+        return { status: "applied" };
+      }
+
+      // C6: Stop immediately when transaction fails on-chain
+      if (txState === "failed") {
+        const statusError = statusRes.status.error
+          ? extractBackendErrorMessage(statusRes.status.error, "")
+          : "";
+        const failReason = statusError
+          ? `Transaction${lineId} failed: ${statusError}`
+          : `Transaction${lineId} failed on Mina.`;
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: `txIncluded${lineId}`,
+            content: failReason,
+            status: "error",
+          },
+        });
+        log.error("mina_tx_failed", { message: failReason });
+        return { status: "failed", error: failReason };
+      }
+
+      // "pending" or "unknown": treat both as waiting within the 60-minute window
+      if (statusRes.status.error) {
+        delay = Math.min(30_000, delay + 5000);
+      }
+    }
+    await sleep(delay);
+  }
+
+  if (isCancelled?.()) {
+    return jobId
+      ? { status: "still_waiting", jobId }
+      : { status: "unknown_outcome", error: LOST_OUTCOME_WARNING, txHash: hash };
+  }
+
+  // Timed out after 60 minutes without "applied" or "failed"
+  const timeoutMsg = `Transaction${lineId} is still pending after 60 minutes. Check your account on the Mina explorer before trying again.`;
   updateTimelineItem({
     groupId,
     update: {
-      lineId: "txIncluded" + lineId,
-      content: successSentMsg,
-      status: "success",
+      lineId: `txIncluded${lineId}`,
+      content: renderUnknownOutcomeNotice({
+        message: timeoutMsg,
+        senderAddress,
+        txHash: hash,
+      }),
+      status: "warning",
     },
   });
-  // if (
-  //   type === "launch" ||
-  //   type === "mint" ||
-  //   type === "transfer" ||
-  //   type === "offer"
-  // ) {
-  //   updateTimelineItem({
-  //     groupId,
-  //     update:
-  //       type === "launch"
-  //         ? messages.contractStateVerified
-  //         : messages.mintBalance,
-  //   });
-  // }
-  updateTimelineItem({
-    groupId,
-    update: {
-      lineId: "minted",
-      content: "Successfully processed transaction",
-      status: "success",
-    },
-  });
-  return true;
+  return { status: "unknown_outcome", error: timeoutMsg, jobId, txHash: hash };
 }
 
 export async function waitForContractVerification(params: {
@@ -452,61 +933,66 @@ export async function waitForContractVerification(params: {
   nftAddress?: string;
   groupId: GroupId;
   updateTimelineItem: UpdateTimelineItemFunction;
+  isCancelled?: () => boolean;
 }): Promise<boolean> {
-  const { groupId, updateTimelineItem, collectionAddress, nftAddress } = params;
+  const {
+    groupId,
+    updateTimelineItem,
+    collectionAddress,
+    nftAddress,
+    isCancelled,
+  } = params;
 
-  let count = 0;
-  const timestamp = Date.now();
+  updateTimelineItem({
+    groupId,
+    update: messages.contractStateVerified,
+  });
+
   let verified = false;
-  try {
-    const info = await getNFTInfo({
-      collectionAddress,
-      nftAddress,
-    });
-    verified = info.success;
-  } catch (error) {
-    log.error("Error verifying token contract state", { error, params });
-  }
-  if (DEBUG)
-    console.log("Waiting for contract state to be verified...", verified);
-  while (!verified && count++ < 100) {
-    if (DEBUG)
-      console.log("Waiting for contract state to be verified...", verified);
-    await sleep(10000);
+  for (let count = 0; count < 60; count += 1) {
+    if (isCancelled?.()) {
+      return false;
+    }
     try {
       const info = await getNFTInfo({
         collectionAddress,
         nftAddress,
       });
-      verified = info.success;
-    } catch (error) {
-      log.error("Error verifying token contract state", { error });
+      if (isCancelled?.()) {
+        return false;
+      }
+      if (info.success) {
+        verified = true;
+        break;
+      }
+    } catch {
+      // Transient transport error; keep polling
     }
+    await sleep(10_000);
   }
-  if (DEBUG) console.log("Final status", { verified, count });
+  if (isCancelled?.()) {
+    return false;
+  }
+
   if (!verified) {
     updateTimelineItem({
       groupId,
       update: {
         lineId: messages.contractStateVerified.lineId,
-        content: "Failed to verify contract state",
-        status: "error",
+        content:
+          "Transaction succeeded, but contract indexing is still catching up.",
+        status: "warning",
       },
     });
-    log.error(
-      "waitForContractVerification: Failed to verify token contract state",
-      {
-        verified,
-      }
-    );
-    return false;
+    return true;
   }
 
+  const targetAddr = nftAddress ?? collectionAddress;
   const tokenStateVerifiedMsg = (
     <>
       <a
-        href={`${explorerAccountUrl()}${nftAddress ?? collectionAddress}`}
-        className="text-accent hover:underline"
+        href={`${explorerAccountUrl()}${encodeURIComponent(targetAddr)}`}
+        className="text-accent hover:underline dark:text-accent-light"
         target="_blank"
         rel="noopener noreferrer"
       >

@@ -1,5 +1,7 @@
 "use client";
 
+import { ChevronLeft, ChevronRight } from "lucide-react";
+
 interface PaginationProps {
   page: number;
   setPage: (page: number) => void;
@@ -11,89 +13,78 @@ export default function Pagination({
   setPage,
   totalPages,
 }: PaginationProps) {
+  const safeTotalPages = Math.max(totalPages, 1);
+  const canPrev = page > 1;
+  const canNext = totalPages > 1 && page < totalPages;
+
+  const pageNumbers: Array<number | "ellipsis-left" | "ellipsis-right"> = [];
+  for (let p = 1; p <= safeTotalPages; p++) {
+    if (p === 1 || p === safeTotalPages || (p >= page - 2 && p <= page + 2)) {
+      pageNumbers.push(p);
+    } else if (p === page - 3 && p > 1) {
+      pageNumbers.push("ellipsis-left");
+    } else if (p === page + 3 && p < safeTotalPages) {
+      pageNumbers.push("ellipsis-right");
+    }
+  }
+
   return (
-    <div className="flex items-center justify-center space-x-3 py-8">
+    <nav
+      aria-label="Pagination"
+      className="flex flex-wrap items-center justify-center gap-2 py-8"
+    >
       <button
+        type="button"
         onClick={() => setPage(Math.max(1, page - 1))}
-        disabled={page === 1}
-        className="flex h-8 w-8 items-center justify-center rounded-full border border-jacarta-100 bg-white text-sm font-semibold dark:border-jacarta-600 dark:bg-jacarta-700 disabled:opacity-50"
+        disabled={!canPrev}
+        aria-label="Previous page"
+        className="flex h-9 w-9 items-center justify-center rounded-full border border-jacarta-100 bg-white text-sm font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-50 dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-accent-light"
       >
-        <span className="sr-only">Previous</span>
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 24 24"
-          width="24"
-          height="24"
-          className="h-4 w-4 fill-jacarta-700 dark:fill-white"
-        >
-          <g transform="scale(-1,1) translate(-24,0)">
-            <path fill="none" d="M0 0h24v24H0z" />
-            <path d="M13.172 12l-4.95-4.95 1.414-1.414L16 12l-6.364 6.364-1.414-1.414z" />
-          </g>
-        </svg>
+        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
       </button>
 
-      <div className="flex items-center justify-center space-x-1">
-        {[...Array(Math.max(totalPages, 1))].map((_, i) => {
-          const pageNum = i + 1;
-
-          // Always show first page, current page, and last page
-          // Show up to 5 pages before and after current page
-          if (
-            pageNum === 1 ||
-            pageNum === totalPages ||
-            pageNum === page ||
-            (pageNum >= page - 5 && pageNum <= page + 5)
-          ) {
+      <div className="flex flex-wrap items-center justify-center gap-1">
+        {pageNumbers.map((entry) => {
+          if (entry === "ellipsis-left" || entry === "ellipsis-right") {
             return (
-              <button
-                key={i}
-                onClick={() => setPage(pageNum)}
-                className={`flex h-8 w-8 items-center justify-center rounded text-sm font-semibold
-          ${
-            page === pageNum
-              ? "bg-accent text-white"
-              : "border border-jacarta-100 bg-white dark:border-jacarta-600 dark:bg-jacarta-700"
-          }`}
+              <span
+                key={entry}
+                aria-hidden="true"
+                className="px-1.5 text-sm text-jacarta-500 dark:text-jacarta-300"
               >
-                {pageNum}
-              </button>
-            );
-          }
-
-          // Show ellipsis for gaps in page numbers
-          if (
-            (pageNum === page - 6 && pageNum > 1) ||
-            (pageNum === page + 6 && pageNum < totalPages)
-          ) {
-            return (
-              <span key={i} className="px-1">
-                ...
+                &hellip;
               </span>
             );
           }
 
-          return null;
+          const isCurrent = page === entry;
+          return (
+            <button
+              key={entry}
+              type="button"
+              onClick={() => setPage(entry)}
+              aria-current={isCurrent ? "page" : undefined}
+              className={`flex h-9 min-w-9 items-center justify-center rounded-lg px-2 text-sm font-semibold tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                isCurrent
+                  ? "bg-accent text-white"
+                  : "border border-jacarta-100 bg-white text-jacarta-700 hover:border-accent hover:text-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-accent-light"
+              }`}
+            >
+              {entry}
+            </button>
+          );
         })}
       </div>
 
       <button
-        onClick={() => setPage(Math.min(totalPages, page + 1))}
-        disabled={page === totalPages}
-        className="flex h-8 w-8 items-center justify-center rounded-full border border-jacarta-100 bg-white text-sm font-semibold dark:border-jacarta-600 dark:bg-jacarta-700 disabled:opacity-50"
+        type="button"
+        onClick={() => setPage(Math.min(safeTotalPages, page + 1))}
+        disabled={!canNext}
+        aria-label="Next page"
+        className="flex h-9 w-9 items-center justify-center rounded-full border border-jacarta-100 bg-white text-sm font-semibold text-jacarta-700 transition-colors hover:border-accent hover:text-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-50 dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white dark:hover:border-accent-light"
       >
-        <span className="sr-only">Next</span>
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 24 24"
-          width="24"
-          height="24"
-          className="h-4 w-4 fill-jacarta-700 dark:fill-white"
-        >
-          <path fill="none" d="M0 0h24v24H0z" />
-          <path d="M13.172 12l-4.95-4.95 1.414-1.414L16 12l-6.364 6.364-1.414-1.414z" />
-        </svg>
+        <ChevronRight className="h-4 w-4" aria-hidden="true" />
       </button>
-    </div>
+    </nav>
   );
 }
