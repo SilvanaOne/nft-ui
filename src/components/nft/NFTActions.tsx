@@ -4,7 +4,6 @@ import type { CollectionInfo, NftInfo } from "@silvana-one/api";
 import { ArrowLeftRight, CheckCircle, ShoppingBag, Tag } from "lucide-react";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { AddressContext } from "@/context/address";
-import { balance } from "@/lib/api";
 import type { TokenAction } from "@/lib/token";
 import { NftActionComponent } from "./NFTAction";
 
@@ -59,9 +58,12 @@ export function NftActionsTab({
   const { address } = useContext(AddressContext);
   const latestAddressRef = useRef(address);
   latestAddressRef.current = address;
-  const tokenBalance = address ? (nftInfo?.owner === address ? 1 : 0) : undefined;
+  const tokenBalance =
+    address && nftInfo ? (nftInfo.owner === address ? 1 : 0) : undefined;
   const [minaBalance, setMinaBalance] = useState<number | undefined>(undefined);
+  const [minaBalanceLoaded, setMinaBalanceLoaded] = useState(false);
   const balanceReqIdRef = useRef(0);
+  const balanceAbortRef = useRef<AbortController | null>(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -69,20 +71,49 @@ export function NftActionsTab({
     return () => {
       isMountedRef.current = false;
       balanceReqIdRef.current += 1;
+      balanceAbortRef.current?.abort();
+      balanceAbortRef.current = null;
     };
   }, []);
 
+  // D2: Fetch balance via Route Handler (/api/balance) instead of a Server Action so it runs in parallel
+  // with getNFTInfo rather than waiting in Next.js's sequential Server Action queue.
   const fetchBalance = useCallback(async () => {
     if (!isMountedRef.current) return;
     const reqId = ++balanceReqIdRef.current;
+    balanceAbortRef.current?.abort();
     const currentAddress = latestAddressRef.current;
     if (!currentAddress) {
+      balanceAbortRef.current = null;
       setMinaBalance(undefined);
+      setMinaBalanceLoaded(false);
       return;
     }
 
+    const controller = new AbortController();
+    balanceAbortRef.current = controller;
+
     try {
-      const minaBalanceRes = await balance(currentAddress);
+      const response = await fetch("/api/balance", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ address: currentAddress }),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      if (
+        !isMountedRef.current ||
+        balanceReqIdRef.current !== reqId ||
+        latestAddressRef.current !== currentAddress
+      ) {
+        return;
+      }
+      if (!response.ok) return;
+      const minaBalanceRes = (await response.json()) as {
+        success?: boolean;
+        balance?: number;
+        hasAccount?: boolean;
+      };
       if (
         !isMountedRef.current ||
         balanceReqIdRef.current !== reqId ||
@@ -92,19 +123,26 @@ export function NftActionsTab({
       }
       if (minaBalanceRes.success) {
         setMinaBalance(
-          minaBalanceRes.balance !== undefined
+          typeof minaBalanceRes.balance === "number"
             ? minaBalanceRes.balance / 10 ** 9
-            : undefined
+            : 0
         );
+        setMinaBalanceLoaded(true);
       }
     } catch {
-      // Non-fatal: preserve current balance on transient transport drop
+      // Non-fatal: preserve current balance (or loading "..." state) on transient transport drop
     }
   }, []);
 
   useEffect(() => {
     setMinaBalance(undefined);
-    if (!address) return;
+    setMinaBalanceLoaded(false);
+    if (!address) {
+      balanceReqIdRef.current += 1;
+      balanceAbortRef.current?.abort();
+      balanceAbortRef.current = null;
+      return;
+    }
     void fetchBalance();
   }, [address, fetchBalance]);
 
@@ -148,10 +186,16 @@ export function NftActionsTab({
           })}
         </div>
 
-        {(tokenBalance !== undefined || minaBalance !== undefined) && (
+        {address && (
           <p className="mt-3 text-sm tabular-nums text-jacarta-600 dark:text-jacarta-200">
-            Your balance: {formatBalance(tokenBalance)} {nftInfo?.name ?? ""}{" "}
-            NFT and {formatBalance(minaBalance)} MINA
+            Your balance:{" "}
+            {tokenBalance !== undefined
+              ? `${formatBalance(tokenBalance)} ${nftInfo?.name ?? ""} NFT`
+              : "... NFT"}{" "}
+            and{" "}
+            {minaBalanceLoaded
+              ? `${formatBalance(minaBalance ?? 0)} MINA`
+              : "... MINA"}
           </p>
         )}
       </div>

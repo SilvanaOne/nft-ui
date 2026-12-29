@@ -1,7 +1,7 @@
 "use client";
 
 import type { CmsnftData, CollectionInfo } from "@silvana-one/api";
-import { Copy, LockOpen, Plus, Sparkles } from "lucide-react";
+import { Copy, LockOpen, Plus, Sparkles, Trash2 } from "lucide-react";
 import Image from "next/image";
 import { useContext, useEffect, useId, useRef, useState } from "react";
 import { toast } from "react-toastify";
@@ -21,11 +21,15 @@ import { getChainId } from "@/lib/chain";
 import {
   CMS_READ_SIGNATURE_TTL_MS,
   type CachedCmsReadSignature,
+  type SavedDraftEntry,
   buildCmsReadMessage,
   cmsStoreNFT,
+  createSavedDraftEntry,
   isCmsReadSignatureValidFor,
   serializeCmsReadSignature,
+  toSavedDraftEntries,
 } from "@/lib/cms";
+import { signAndDeleteDraft } from "@/lib/draft-delete";
 import { ensureIpfsImageUrl } from "@/lib/ipfs-client";
 import { log } from "@/lib/log";
 import {
@@ -42,7 +46,10 @@ import {
   type LaunchCollectionData,
   NftPermissions,
   type Permissions,
+  type SourceDraftRef,
   type Trait,
+  resolveNftPermissionFlags,
+  validateNftPermissionsCombination,
 } from "@/lib/token";
 import {
   MAX_FIELD_STRING_BYTES,
@@ -60,11 +67,6 @@ export interface CmsSignature {
   scalar?: string;
   expiry: number;
   publicKey?: string;
-}
-
-interface SavedDraftEntry {
-  id: string;
-  nft: CmsnftData;
 }
 
 export function LaunchForm({
@@ -132,17 +134,26 @@ export function LaunchForm({
   const [nftData, setNftData] = useState<SavedDraftEntry[]>([]);
   const [draftsLoaded, setDraftsLoaded] = useState(false);
   const [loadingDrafts, setLoadingDrafts] = useState(false);
+  const [deletingDraft, setDeletingDraft] = useState(false);
   const [draftsError, setDraftsError] = useState<string | undefined>(undefined);
   const [draftsExpired, setDraftsExpired] = useState(false);
   const [selectedDraftId, setSelectedDraftId] = useState<string>("");
   const nextDraftKeyRef = useRef(1);
+  const initialSourceDraftRef = useRef<SourceDraftRef | undefined>(
+    initialData?.sourceDraft
+  );
+  const initialAdminAddressRef = useRef<string | undefined>(
+    initialData?.adminAddress
+  );
+
+  const allocateDraftKey = () => {
+    const id = `draft-${nextDraftKeyRef.current}`;
+    nextDraftKeyRef.current += 1;
+    return id;
+  };
 
   const toDraftEntries = (list: CmsnftData[]): SavedDraftEntry[] =>
-    list.map((nft) => {
-      const id = `draft-${nextDraftKeyRef.current}`;
-      nextDraftKeyRef.current += 1;
-      return { id, nft };
-    });
+    toSavedDraftEntries(list, allocateDraftKey);
 
   const [traitsOpen, setTraitsOpen] = useState(false);
   const [permissionsOpen, setPermissionsOpen] = useState(false);
@@ -155,6 +166,7 @@ export function LaunchForm({
     name?: string;
     symbol?: string;
     traits?: string;
+    permissions?: string;
     wallet?: string;
     collection?: string;
     general?: string;
@@ -167,6 +179,13 @@ export function LaunchForm({
   const cachedDraftSigRef = useRef<CachedCmsReadSignature | null>(null);
   const draftReadEpochRef = useRef(0);
   const prevDraftScopeRef = useRef<string>("");
+  const deletingDraftRef = useRef(false);
+  const loadingDraftsRef = useRef(false);
+  const savingDraftRef = useRef(false);
+  const pendingDraftNoticeRef = useRef<{
+    account: string;
+    notice: string;
+  } | null>(null);
 
   const { address, setAddress } = useContext(AddressContext);
 
@@ -221,15 +240,24 @@ export function LaunchForm({
         initialCollectionRef.current = null;
         setCollections(sorted);
         setCollectionsTruncated(Boolean(res.truncated));
-        setCollectionAddress(
+        const nextCollection =
           preferred && sorted.some((c) => c.collectionAddress === preferred)
             ? preferred
-            : (sorted[0]?.collectionAddress ?? "")
-        );
+            : (sorted[0]?.collectionAddress ?? "");
+        if (
+          nextCollection === "" &&
+          pendingDraftNoticeRef.current?.account === address
+        ) {
+          pendingDraftNoticeRef.current = null;
+        }
+        setCollectionAddress(nextCollection);
       } else {
         setCollections([]);
         setCollectionsTruncated(false);
         setCollectionAddress("");
+        if (pendingDraftNoticeRef.current?.account === address) {
+          pendingDraftNoticeRef.current = null;
+        }
         setCollectionsError(
           res.error || "Could not load your collections. Please try again."
         );
@@ -248,12 +276,37 @@ export function LaunchForm({
     prevDraftScopeRef.current = scope;
     draftReadEpochRef.current += 1;
     cachedDraftSigRef.current = null;
+    deletingDraftRef.current = false;
+    loadingDraftsRef.current = false;
     setNftData([]);
     setDraftsLoaded(false);
     setLoadingDrafts(false);
-    setDraftsError(undefined);
+    setDeletingDraft(false);
+    const pending = pendingDraftNoticeRef.current;
+    if (pending && pending.account === address) {
+      setDraftsError(pending.notice);
+      if (collectionAddress !== "") {
+        pendingDraftNoticeRef.current = null;
+      }
+    } else {
+      if (pending) {
+        pendingDraftNoticeRef.current = null;
+      }
+      setDraftsError(undefined);
+    }
     setDraftsExpired(false);
     setSelectedDraftId("");
+    if (
+      initialSourceDraftRef.current &&
+      ((collectionAddress !== "" &&
+        initialSourceDraftRef.current.collectionAddress !==
+          collectionAddress) ||
+        (address &&
+          initialAdminAddressRef.current &&
+          address !== initialAdminAddressRef.current))
+    ) {
+      initialSourceDraftRef.current = undefined;
+    }
   }, [address, collectionAddress]);
 
   const traitsSummary =
@@ -266,7 +319,8 @@ export function LaunchForm({
 
   const permissionsSummary =
     permissions &&
-    (!permissions.nft.isDefault() || !permissions.collection.isDefault())
+    (!permissions.nft.isDefault() ||
+      (mintType === "collection" && !permissions.collection.isDefault()))
       ? "Custom"
       : "Standard";
 
@@ -282,6 +336,7 @@ export function LaunchForm({
     setImage(undefined);
     setImageURL(nft.imageURL);
     setImageError(undefined);
+    setDraftsError(undefined);
 
     if (nft.traits && nft.traits.length > 0) {
       setTraits(
@@ -305,11 +360,118 @@ export function LaunchForm({
     }
   };
 
+  const handleDeleteSelectedDraft = async () => {
+    if (
+      !selectedDraftId ||
+      !isValidMinaAddress(collectionAddress) ||
+      deletingDraftRef.current ||
+      loadingDraftsRef.current ||
+      savingDraftRef.current ||
+      deletingDraft ||
+      loadingDrafts ||
+      savingDraft
+    ) {
+      return;
+    }
+    if (!address) {
+      setDraftsError("Connect your wallet to delete a saved draft.");
+      return;
+    }
+    const selectedEntry = nftData.find((entry) => entry.id === selectedDraftId);
+    if (!selectedEntry || selectedEntry.cmsId === undefined) return;
+
+    const targetDraftId = selectedEntry.cmsId;
+    const myEpoch = ++draftReadEpochRef.current;
+    const targetCollection = collectionAddress;
+    deletingDraftRef.current = true;
+    setDeletingDraft(true);
+    setDraftsError(undefined);
+
+    try {
+      const result = await signAndDeleteDraft({
+        collectionAddress: targetCollection,
+        id: targetDraftId,
+        nftName: selectedEntry.nft.name,
+        expectedAccount: address,
+        isCancelled: () =>
+          !isMountedRef.current || draftReadEpochRef.current !== myEpoch,
+      });
+
+      if (!isMountedRef.current || draftReadEpochRef.current !== myEpoch) {
+        return;
+      }
+
+      if (result.status === "cancelled") return;
+
+      if (result.status === "account_changed") {
+        const notice =
+          "Your Auro Wallet account changed. Select a collection and click Show my saved drafts again.";
+        pendingDraftNoticeRef.current = {
+          account: result.actualAccount,
+          notice,
+        };
+        cachedDraftSigRef.current = null;
+        setNftData([]);
+        setDraftsLoaded(false);
+        setDraftsExpired(false);
+        setSelectedDraftId("");
+        setCollectionAddress("");
+        setAdminAddress(result.actualAccount);
+        setAddress(result.actualAccount);
+        setDraftsError(notice);
+        toast.info(notice);
+        return;
+      }
+
+      if (result.status === "error") {
+        setDraftsError(result.error);
+        return;
+      }
+
+      setNftData((prev) =>
+        prev.filter(
+          (entry) =>
+            entry.id !== selectedEntry.id && entry.cmsId !== targetDraftId
+        )
+      );
+      setSelectedDraftId("");
+      setDraftsError(undefined);
+      if (initialSourceDraftRef.current?.cmsId === targetDraftId) {
+        initialSourceDraftRef.current = undefined;
+      }
+      toast.success(
+        result.deleted === 0
+          ? "Saved draft was already removed from the server."
+          : "Saved draft deleted."
+      );
+    } finally {
+      if (draftReadEpochRef.current === myEpoch) {
+        deletingDraftRef.current = false;
+        if (isMountedRef.current) {
+          setDeletingDraft(false);
+        }
+      }
+    }
+  };
+
   const handleShowSavedDrafts = async (forceResign = false) => {
-    if (!isValidMinaAddress(collectionAddress) || loadingDrafts) return;
+    if (
+      !isValidMinaAddress(collectionAddress) ||
+      loadingDraftsRef.current ||
+      deletingDraftRef.current ||
+      savingDraftRef.current ||
+      loadingDrafts ||
+      deletingDraft ||
+      savingDraft
+    ) {
+      return;
+    }
 
     const myEpoch = ++draftReadEpochRef.current;
     const targetCollection = collectionAddress;
+    loadingDraftsRef.current = true;
+    deletingDraftRef.current = false;
+    setDeletingDraft(false);
     setLoadingDrafts(true);
     setDraftsError(undefined);
 
@@ -345,24 +507,43 @@ export function LaunchForm({
 
       const targetAccount = walletInfo.address;
       if (address && targetAccount !== address) {
-        // M1: Wallet account switched before AddressContext updated -> clear previous account's drafts & abort
+        // M1: Wallet account switched before AddressContext updated -> clear previous account's drafts & notify
+        const notice =
+          "Your Auro Wallet account changed. Select a collection and click Show my saved drafts again.";
+        pendingDraftNoticeRef.current = {
+          account: targetAccount,
+          notice,
+        };
         cachedDraftSigRef.current = null;
         setNftData([]);
         setDraftsLoaded(false);
         setDraftsExpired(false);
         setSelectedDraftId("");
+        setCollectionAddress("");
         setAdminAddress(targetAccount);
         setAddress(targetAccount);
-        setDraftsError(
-          "Your Auro Wallet account changed. Select a collection and click Show my saved drafts again."
-        );
+        setDraftsError(notice);
+        toast.info(notice);
         return;
       }
       if (!address) {
-        prevDraftScopeRef.current = `${targetAccount}:${targetCollection}`;
+        // Hydrate AddressContext and collections first so loadCollections cannot cancel an open sign prompt
+        const notice = "Wallet connected. Click Show my saved drafts again.";
+        initialCollectionRef.current = {
+          adminAddress: targetAccount,
+          collectionAddress: targetCollection,
+        };
+        pendingDraftNoticeRef.current = {
+          account: targetAccount,
+          notice,
+        };
         cachedDraftSigRef.current = null;
+        setCollectionAddress("");
         setAdminAddress(targetAccount);
         setAddress(targetAccount);
+        setDraftsError(notice);
+        toast.info(notice);
+        return;
       }
 
       const mina = getAuroProvider();
@@ -528,8 +709,11 @@ export function LaunchForm({
         )
       );
     } finally {
-      if (isMountedRef.current && draftReadEpochRef.current === myEpoch) {
-        setLoadingDrafts(false);
+      if (draftReadEpochRef.current === myEpoch) {
+        loadingDraftsRef.current = false;
+        if (isMountedRef.current) {
+          setLoadingDrafts(false);
+        }
       }
     }
   };
@@ -595,6 +779,8 @@ export function LaunchForm({
 
   const handleGenerateRandomData = () => {
     imageSelectionGenRef.current += 1;
+    initialSourceDraftRef.current = undefined;
+    setSelectedDraftId("");
     setName(randomName());
     setSymbol("NFT");
     setDescription(randomText());
@@ -653,6 +839,12 @@ export function LaunchForm({
         break;
       }
     }
+    const permCheck = validateNftPermissionsCombination(
+      resolveNftPermissionFlags(permissions?.nft)
+    );
+    if (!permCheck.valid) {
+      nextErrors.permissions = permCheck.error;
+    }
     if (mintType === "nft" && !isValidMinaAddress(collectionAddress)) {
       nextErrors.collection = "Select a valid collection first.";
     }
@@ -698,6 +890,30 @@ export function LaunchForm({
       isPrivate: Boolean(trait.isPrivate),
     }));
 
+    const selectedDraft =
+      mintType === "nft" && selectedDraftId
+        ? nftData.find((entry) => entry.id === selectedDraftId)
+        : undefined;
+    const trimmedSelectedDraftName = selectedDraft?.nft.name?.trim();
+    const sourceDraft: SourceDraftRef | undefined =
+      mintType === "nft" &&
+      selectedDraft &&
+      selectedDraft.cmsId !== undefined &&
+      isValidMinaAddress(collectionAddress)
+        ? {
+            collectionAddress,
+            cmsId: selectedDraft.cmsId,
+            ...(trimmedSelectedDraftName
+              ? { nftName: trimmedSelectedDraftName }
+              : {}),
+          }
+        : mintType === "nft" &&
+            !selectedDraft &&
+            initialSourceDraftRef.current?.collectionAddress ===
+              collectionAddress
+          ? initialSourceDraftRef.current
+          : undefined;
+
     const launchData: LaunchCollectionData = {
       symbol: effectiveSymbol,
       mintType,
@@ -711,15 +927,32 @@ export function LaunchForm({
       bannerURL: mintType === "collection" ? bannerURL : undefined,
       adminAddress,
       traits: normalizedTraits,
-      collectionPermissions: permissions?.collection,
-      nftPermissions: permissions?.nft,
+      collectionPermissions:
+        permissions?.collection ?? new CollectionPermissions(),
+      nftPermissions: permissions?.nft ?? new NftPermissions(),
+      ...(!storeInCMS && sourceDraft ? { sourceDraft } : {}),
     };
 
     if (!storeInCMS) {
+      if (
+        savingDraftRef.current ||
+        deletingDraftRef.current ||
+        loadingDraftsRef.current
+      ) {
+        return;
+      }
       onLaunch(launchData);
       return;
     }
 
+    if (
+      savingDraftRef.current ||
+      deletingDraftRef.current ||
+      loadingDraftsRef.current
+    ) {
+      return;
+    }
+    savingDraftRef.current = true;
     setSavingDraft(true);
     setFormErrors((prev) => ({ ...prev, general: undefined, wallet: undefined }));
     // H1: Capture collection and draft epoch BEFORE any await so account/collection switches never leak drafts
@@ -729,8 +962,14 @@ export function LaunchForm({
       // Verify active-chain wallet connection BEFORE uploading draft artwork to IPFS
       const expectedChain = getChainId();
       let walletInfo = await getWalletInfo();
+      if (!isMountedRef.current || draftReadEpochRef.current !== saveEpoch) {
+        return;
+      }
       if (!walletInfo.address || walletInfo.network !== expectedChain) {
         const connectRes = await connectWallet();
+        if (!isMountedRef.current || draftReadEpochRef.current !== saveEpoch) {
+          return;
+        }
         if (!connectRes.success) {
           setFormErrors((prev) => ({
             ...prev,
@@ -741,6 +980,9 @@ export function LaunchForm({
           return;
         }
         walletInfo = await getWalletInfo();
+        if (!isMountedRef.current || draftReadEpochRef.current !== saveEpoch) {
+          return;
+        }
       }
       if (!walletInfo.address || walletInfo.network !== expectedChain) {
         setFormErrors((prev) => ({
@@ -750,13 +992,20 @@ export function LaunchForm({
         return;
       }
       if (walletInfo.address !== adminAddress) {
+        const notice =
+          "Your Auro Wallet account changed. Select a collection for the active account and click Save draft again.";
+        pendingDraftNoticeRef.current = {
+          account: walletInfo.address,
+          notice,
+        };
+        setCollectionAddress("");
         setAdminAddress(walletInfo.address);
         setAddress(walletInfo.address);
         setFormErrors((prev) => ({
           ...prev,
-          wallet:
-            "Your Auro Wallet account changed. Select a collection for the active account and click Save draft again.",
+          wallet: notice,
         }));
+        toast.info(notice);
         return;
       }
 
@@ -773,6 +1022,9 @@ export function LaunchForm({
         file: launchData.image,
         existingUrl: launchData.imageURL,
       });
+      if (!isMountedRef.current || draftReadEpochRef.current !== saveEpoch) {
+        return;
+      }
       if (!uploaded.success || !uploaded.url) {
         setImageError(uploaded.error ?? "Failed to upload draft image to IPFS.");
         return;
@@ -806,10 +1058,16 @@ export function LaunchForm({
       try {
         signed = await mina.signMessage({ message });
       } catch (err: unknown) {
+        if (!isMountedRef.current || draftReadEpochRef.current !== saveEpoch) {
+          return;
+        }
         setFormErrors((prev) => ({
           ...prev,
           wallet: formatAuroError(err),
         }));
+        return;
+      }
+      if (!isMountedRef.current || draftReadEpochRef.current !== saveEpoch) {
         return;
       }
 
@@ -859,6 +1117,9 @@ export function LaunchForm({
         nft: convertResult.nft,
         signature: JSON.stringify(signatureData),
       });
+      if (!isMountedRef.current) {
+        return;
+      }
 
       if (storeResult.success) {
         toast.success("NFT draft saved for minting later.");
@@ -902,28 +1163,40 @@ export function LaunchForm({
                   cachedDraftSigRef.current = null;
                   setNftData((prev) => [
                     ...prev,
-                    ...toDraftEntries([convertResult.nft]),
+                    createSavedDraftEntry({
+                      entryKey: allocateDraftKey(),
+                      nft: convertResult.nft,
+                      storedId: storeResult.id,
+                    }),
                   ]);
                   setDraftsLoaded(true);
+                  setSelectedDraftId("");
                 }
               }
             }
           } else {
-            // A6: Do not open the wallet a second time; add the saved draft to the page list
+            // A6/E1: Do not open the wallet a second time; add the saved draft with its returned ID
             setNftData((prev) => [
               ...prev,
-              ...toDraftEntries([convertResult.nft]),
+              createSavedDraftEntry({
+                entryKey: allocateDraftKey(),
+                nft: convertResult.nft,
+                storedId: storeResult.id,
+              }),
             ]);
             setDraftsLoaded(true);
             setDraftsError(undefined);
+            setSelectedDraftId("");
           }
         }
       } else {
         log.error("cms_store_nft_failed", { message: storeResult.error });
-        setFormErrors((prev) => ({
-          ...prev,
-          general: storeResult.error,
-        }));
+        if (isMountedRef.current && draftReadEpochRef.current === saveEpoch) {
+          setFormErrors((prev) => ({
+            ...prev,
+            general: storeResult.error,
+          }));
+        }
       }
     } catch (error: unknown) {
       const message = extractBackendErrorMessage(
@@ -931,18 +1204,27 @@ export function LaunchForm({
         "Could not save NFT draft right now."
       );
       log.error("cms_store_nft_exception", { message });
-      setFormErrors((prev) => ({
-        ...prev,
-        general: message,
-      }));
+      if (isMountedRef.current && draftReadEpochRef.current === saveEpoch) {
+        setFormErrors((prev) => ({
+          ...prev,
+          general: message,
+        }));
+      }
     } finally {
-      setSavingDraft(false);
+      savingDraftRef.current = false;
+      if (isMountedRef.current) {
+        setSavingDraft(false);
+      }
     }
   };
 
   const showFields =
     mintType === "collection" ||
     (mintType === "nft" && isValidMinaAddress(collectionAddress));
+
+  const selectedDraftEntry = selectedDraftId
+    ? nftData.find((entry) => entry.id === selectedDraftId)
+    : undefined;
 
   return (
     <section className="relative py-24 dark:bg-jacarta-800">
@@ -985,7 +1267,8 @@ export function LaunchForm({
                 <button
                   type="button"
                   aria-pressed={mintType === "collection"}
-                  className={`flex-1 rounded-l-lg px-4 py-3 text-center text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                  disabled={loadingDrafts || deletingDraft || savingDraft}
+                  className={`flex-1 rounded-l-lg px-4 py-3 text-center text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-60 ${
                     mintType === "collection"
                       ? "bg-accent text-white"
                       : "text-jacarta-600 hover:bg-jacarta-50 dark:text-jacarta-200 dark:hover:bg-jacarta-600"
@@ -997,7 +1280,8 @@ export function LaunchForm({
                 <button
                   type="button"
                   aria-pressed={mintType === "nft"}
-                  className={`flex-1 rounded-r-lg px-4 py-3 text-center text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                  disabled={loadingDrafts || deletingDraft || savingDraft}
+                  className={`flex-1 rounded-r-lg px-4 py-3 text-center text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent disabled:cursor-not-allowed disabled:opacity-60 ${
                     mintType === "nft"
                       ? "bg-accent text-white"
                       : "text-jacarta-600 hover:bg-jacarta-50 dark:text-jacarta-200 dark:hover:bg-jacarta-600"
@@ -1023,6 +1307,7 @@ export function LaunchForm({
               >
                 <select
                   id={collectionSelectId}
+                  disabled={loadingDrafts || deletingDraft || savingDraft}
                   aria-invalid={Boolean(formErrors.collection)}
                   aria-describedby={
                     formErrors.collection
@@ -1069,7 +1354,7 @@ export function LaunchForm({
                   <Button
                     variant="secondary"
                     size="sm"
-                    disabled={loadingDrafts}
+                    disabled={loadingDrafts || deletingDraft || savingDraft}
                     onClick={() => {
                       void handleShowSavedDrafts(draftsExpired);
                     }}
@@ -1100,38 +1385,63 @@ export function LaunchForm({
                 )}
 
                 {nftData.length > 0 && (
-                  <Field id={savedNftSelectId} label="Saved NFTs">
-                    <select
-                      id={savedNftSelectId}
-                      value={selectedDraftId}
-                      className="w-full rounded-lg border border-jacarta-100 bg-white py-3 text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white"
-                      onChange={(e) => {
-                        const nextId = e.target.value;
-                        setSelectedDraftId(nextId);
-                        if (!nextId) return;
-                        const found = nftData.find(
-                          (entry) => entry.id === nextId
-                        );
-                        if (found) restoreSavedNFT(found.nft);
-                      }}
-                    >
-                      <option value="">Select a saved NFT draft...</option>
-                      {nftData.map((entry, index) => {
-                        const draftName = entry.nft.name || "Unnamed draft";
-                        const hasDuplicateName =
-                          nftData.filter(
-                            (d) => (d.nft.name || "Unnamed draft") === draftName
-                          ).length > 1;
-                        return (
-                          <option key={entry.id} value={entry.id}>
-                            {hasDuplicateName
-                              ? `${draftName} (#${index + 1})`
-                              : draftName}
-                          </option>
-                        );
-                      })}
-                    </select>
-                  </Field>
+                  <>
+                    <Field id={savedNftSelectId} label="Saved NFTs">
+                      <select
+                        id={savedNftSelectId}
+                        value={selectedDraftId}
+                        disabled={loadingDrafts || deletingDraft || savingDraft}
+                        className="w-full rounded-lg border border-jacarta-100 bg-white py-3 text-sm text-jacarta-700 focus:border-accent focus:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-white"
+                        onChange={(e) => {
+                          const nextId = e.target.value;
+                          setSelectedDraftId(nextId);
+                          initialSourceDraftRef.current = undefined;
+                          if (!nextId) return;
+                          const found = nftData.find(
+                            (entry) => entry.id === nextId
+                          );
+                          if (found) restoreSavedNFT(found.nft);
+                        }}
+                      >
+                        <option value="">Select a saved NFT draft...</option>
+                        {nftData.map((entry, index) => {
+                          const draftName = entry.nft.name || "Unnamed draft";
+                          const hasDuplicateName =
+                            nftData.filter(
+                              (d) =>
+                                (d.nft.name || "Unnamed draft") === draftName
+                            ).length > 1;
+                          return (
+                            <option key={entry.id} value={entry.id}>
+                              {hasDuplicateName
+                                ? `${draftName} (#${index + 1})`
+                                : draftName}
+                            </option>
+                          );
+                        })}
+                      </select>
+                    </Field>
+                    {selectedDraftEntry?.cmsId !== undefined && (
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                        <span className="text-xs text-jacarta-500 dark:text-jacarta-300">
+                          Remove this saved draft from the server
+                        </span>
+                        <Button
+                          variant="destructive"
+                          size="sm"
+                          disabled={
+                            deletingDraft || loadingDrafts || savingDraft
+                          }
+                          onClick={() => {
+                            void handleDeleteSelectedDraft();
+                          }}
+                        >
+                          <Trash2 className="h-4 w-4" aria-hidden="true" />
+                          {deletingDraft ? "Deleting draft..." : "Delete draft"}
+                        </Button>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             )}
@@ -1282,6 +1592,11 @@ export function LaunchForm({
                   <button
                     type="button"
                     aria-label={`Edit permissions: ${permissionsSummary}`}
+                    aria-describedby={
+                      formErrors.permissions
+                        ? `${baseId}-permissions-error`
+                        : undefined
+                    }
                     onClick={() => setPermissionsOpen(true)}
                     className="flex w-full items-center justify-between rounded-lg border border-jacarta-100 bg-white px-4 py-3 text-sm text-jacarta-700 transition-colors hover:border-accent focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent dark:border-jacarta-600 dark:bg-jacarta-700 dark:text-jacarta-200"
                   >
@@ -1291,6 +1606,15 @@ export function LaunchForm({
                       aria-hidden="true"
                     />
                   </button>
+                  {formErrors.permissions && (
+                    <p
+                      id={`${baseId}-permissions-error`}
+                      role="alert"
+                      className="mt-1.5 text-xs font-medium text-red-700 dark:text-red-300"
+                    >
+                      {formErrors.permissions}
+                    </p>
+                  )}
                 </div>
 
                 <div>
@@ -1364,7 +1688,7 @@ export function LaunchForm({
                   <Button
                     variant="primary"
                     size="lg"
-                    disabled={savingDraft}
+                    disabled={savingDraft || deletingDraft || loadingDrafts}
                     onClick={() => {
                       void handleSubmit(false);
                     }}
@@ -1380,7 +1704,7 @@ export function LaunchForm({
                     <Button
                       variant="secondary"
                       size="lg"
-                      disabled={savingDraft}
+                      disabled={savingDraft || deletingDraft || loadingDrafts}
                       onClick={() => {
                         void handleSubmit(true);
                       }}
@@ -1471,7 +1795,12 @@ export function LaunchForm({
         open={permissionsOpen}
         onOpenChange={setPermissionsOpen}
         initialPermissions={permissions}
-        onSubmit={setPermissions}
+        onSubmit={(nextPermissions) => {
+          setPermissions(nextPermissions);
+          if (formErrors.permissions) {
+            setFormErrors((prev) => ({ ...prev, permissions: undefined }));
+          }
+        }}
         mintType={mintType}
       />
 

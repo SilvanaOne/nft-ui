@@ -44,6 +44,8 @@ export interface PersistedLaunchProgress {
   name: string;
   symbol: string;
   imageURL?: string;
+  sourceDraftId?: number;
+  sourceDraftName?: string;
   status: PersistedLaunchStatus;
   lastError?: string;
 }
@@ -129,6 +131,18 @@ export function readPersistedLaunchProgress(): PersistedLaunchProgress | null {
       typeof obj.lastError === "string" && obj.lastError.trim().length > 0
         ? obj.lastError.trim().slice(0, 1000)
         : undefined;
+    const sourceDraftId =
+      typeof obj.sourceDraftId === "number" &&
+      Number.isSafeInteger(obj.sourceDraftId) &&
+      obj.sourceDraftId > 0
+        ? obj.sourceDraftId
+        : undefined;
+    const sourceDraftName =
+      typeof obj.sourceDraftName === "string" &&
+      obj.sourceDraftName.trim().length > 0 &&
+      obj.sourceDraftName.trim().length <= 128
+        ? obj.sourceDraftName.trim()
+        : undefined;
     return {
       version: 1,
       chain: activeChain,
@@ -142,6 +156,10 @@ export function readPersistedLaunchProgress(): PersistedLaunchProgress | null {
       name: obj.name.trim(),
       symbol: obj.symbol.trim() || "NFT",
       imageURL,
+      ...(sourceDraftId !== undefined ? { sourceDraftId } : {}),
+      ...(sourceDraftId !== undefined && sourceDraftName
+        ? { sourceDraftName }
+        : {}),
       status: obj.status,
       lastError,
     };
@@ -165,6 +183,12 @@ export function writePersistedLaunchProgress(
   try {
     const activeChain = getChain();
     // Strictly persist only non-secret public tracking fields — never keys, passwords, or signed payloads
+    const sanitizedDraftId =
+      typeof progress.sourceDraftId === "number" &&
+      Number.isSafeInteger(progress.sourceDraftId) &&
+      progress.sourceDraftId > 0
+        ? progress.sourceDraftId
+        : undefined;
     const sanitized: PersistedLaunchProgress = {
       version: 1,
       chain: activeChain,
@@ -179,6 +203,14 @@ export function writePersistedLaunchProgress(
       symbol: (progress.symbol || "NFT").slice(0, 32),
       ...(progress.imageURL && isAllowedPinataIpfsUrl(progress.imageURL)
         ? { imageURL: progress.imageURL }
+        : {}),
+      ...(sanitizedDraftId !== undefined
+        ? { sourceDraftId: sanitizedDraftId }
+        : {}),
+      ...(sanitizedDraftId !== undefined &&
+      progress.sourceDraftName &&
+      progress.sourceDraftName.trim().length > 0
+        ? { sourceDraftName: progress.sourceDraftName.trim().slice(0, 128) }
         : {}),
       status: progress.status,
       ...(progress.lastError
@@ -392,6 +424,16 @@ const launchTokenReducer = (
         : state;
     case "HYDRATE_PERSISTED_LAUNCH": {
       const { progress, timelineGroups } = action.payload;
+      const hydratedSourceDraft =
+        progress.mintType === "nft" && progress.sourceDraftId !== undefined
+          ? {
+              collectionAddress: progress.collectionAddress,
+              cmsId: progress.sourceDraftId,
+              ...(progress.sourceDraftName
+                ? { nftName: progress.sourceDraftName }
+                : {}),
+            }
+          : undefined;
       return {
         ...initialState,
         tokenData: {
@@ -403,6 +445,7 @@ const launchTokenReducer = (
           imageURL: progress.imageURL,
           adminAddress: progress.senderAddress,
           traits: [],
+          ...(hydratedSourceDraft ? { sourceDraft: hydratedSourceDraft } : {}),
         },
         timelineItems: timelineGroups,
         collectionAddress: progress.collectionAddress,

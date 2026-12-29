@@ -108,6 +108,9 @@ export default function NftDetails({
   const latestItemRef = useRef<NftInfo | undefined>(item);
   const activeTargetRef = useRef(`${collectionAddress}:${tokenAddress}`);
   activeTargetRef.current = `${collectionAddress}:${tokenAddress}`;
+  const activeTabRef = useRef(activeTab);
+  activeTabRef.current = activeTab;
+  const loadedTxTargetRef = useRef<string | null>(null);
   const isMountedRef = useRef(true);
 
   useEffect(() => {
@@ -245,35 +248,62 @@ export default function NftDetails({
   }, [address, setAddress]);
 
   useEffect(() => {
+    const scopePrefix = `${collectionAddress}:${tokenAddress}:`;
+    if (
+      loadedTxTargetRef.current !== null &&
+      !loadedTxTargetRef.current.startsWith(scopePrefix)
+    ) {
+      loadedTxTargetRef.current = null;
+    }
+    setTxError(undefined);
+    setTxLoading(false);
+  }, [collectionAddress, tokenAddress]);
+
+  // D2: Lazy-load transactions only when the Transactions tab is opened so initial NFT page load
+  // does not queue a slow Blockberry Server Action behind getNFTInfo.
+  useEffect(() => {
+    if (activeTab !== "transactions" || !item?.tokenId) return;
+    const txTargetKey = `${collectionAddress}:${tokenAddress}:${item.tokenId}`;
+    if (loadedTxTargetRef.current === txTargetKey) return;
+
     let active = true;
     async function loadTransactions() {
-      if (!item?.tokenId) return;
       setTxLoading(true);
       setTxError(undefined);
-      const res = await getTransactions({
-        collectionAddress,
-        nftAddress: tokenAddress,
-      });
-      if (!active) return;
-      if (res.success) {
-        dispatch({
-          type: "SET_NFT_TRANSACTIONS",
-          payload: {
-            collectionAddress,
-            tokenAddress,
-            transactions: res.transactions,
-          },
+      try {
+        const res = await getTransactions({
+          collectionAddress,
+          nftAddress: tokenAddress,
         });
-      } else {
-        setTxError(res.error);
+        if (!active) return;
+        if (res.success) {
+          loadedTxTargetRef.current = txTargetKey;
+          dispatch({
+            type: "SET_NFT_TRANSACTIONS",
+            payload: {
+              collectionAddress,
+              tokenAddress,
+              transactions: res.transactions,
+            },
+          });
+        } else {
+          setTxError(res.error);
+        }
+      } catch {
+        if (!active) return;
+        setTxError("Could not load transactions. Please try again.");
+      } finally {
+        if (active) {
+          setTxLoading(false);
+        }
       }
-      setTxLoading(false);
     }
     void loadTransactions();
     return () => {
       active = false;
+      setTxLoading(false);
     };
-  }, [collectionAddress, tokenAddress, item?.tokenId, dispatch]);
+  }, [activeTab, collectionAddress, tokenAddress, item?.tokenId, dispatch]);
 
   const handleActionApplied = useCallback(async () => {
     const targetKey = `${collectionAddress}:${tokenAddress}`;
@@ -343,6 +373,10 @@ export default function NftDetails({
     }
 
     if (!isMountedRef.current || activeTargetRef.current !== targetKey) return;
+    // Mark cached transactions stale so opening the Transactions tab fetches fresh history;
+    // only fetch immediately if the user is already viewing the Transactions tab.
+    loadedTxTargetRef.current = null;
+    if (activeTabRef.current !== "transactions") return;
     try {
       const txRes = await getTransactions({
         collectionAddress,
@@ -352,6 +386,9 @@ export default function NftDetails({
         return;
       }
       if (txRes.success) {
+        if (latestItemRef.current?.tokenId) {
+          loadedTxTargetRef.current = `${collectionAddress}:${tokenAddress}:${latestItemRef.current.tokenId}`;
+        }
         dispatch({
           type: "SET_NFT_TRANSACTIONS",
           payload: {
@@ -647,7 +684,15 @@ export default function NftDetails({
 
         <NftStats
           transactions={transactions}
-          transactionsLoading={txLoading || itemLoading || (!item && !loadError)}
+          transactionsLoading={
+            txLoading ||
+            itemLoading ||
+            (!item && !loadError) ||
+            (activeTab === "transactions" &&
+              Boolean(item?.tokenId) &&
+              !txError &&
+              transactions === undefined)
+          }
           transactionsError={txError}
           tokenAddress={tokenAddress}
           collectionAddress={collectionAddress}

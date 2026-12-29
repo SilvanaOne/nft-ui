@@ -40,8 +40,22 @@ import {
   extractBackendErrorMessage,
 } from "./api-errors";
 import { getChain } from "./chain";
-import { validateCmsReadSignatureEnvelope } from "./cms";
+import {
+  extractPositiveDraftId,
+  parseCmsStoreReply,
+  validateCmsDeleteSignatureEnvelope,
+  validateCmsReadSignatureEnvelope,
+  validateCmsStoreSignatureEnvelope,
+} from "./cms";
 import { checkRateLimit } from "./server/rate-limit";
+import {
+  DEFAULT_COLLECTION_PERMISSIONS,
+  DEFAULT_NFT_PERMISSIONS,
+  buildCollectionDataPayload,
+  buildNftDataPayload,
+  resolveNftPermissionFlags,
+  validateNftPermissionsCombination,
+} from "./token";
 import {
   MAX_COLLECTIONS_PER_TX_QUERY,
   MAX_FIELD_STRING_BYTES,
@@ -62,7 +76,106 @@ const MAX_CMS_NFT_BYTES = 64 * 1024;
 const MAX_TRAITS_COUNT = 50;
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
-  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    return false;
+  }
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+const NFT_PERMISSION_KEYS = Object.keys(DEFAULT_NFT_PERMISSIONS);
+const COLLECTION_PERMISSION_KEYS = [
+  ...Object.keys(DEFAULT_COLLECTION_PERMISSIONS),
+  "isPaused",
+];
+
+function validatePermissionFlagsObject(
+  value: unknown,
+  booleanKeys: readonly string[],
+  label: string
+): string | null {
+  if (value === undefined) return null;
+  if (!isPlainObject(value)) {
+    return `Invalid ${label} permissions payload.`;
+  }
+  for (const key of booleanKeys) {
+    const flag = value[key];
+    if (flag !== undefined && typeof flag !== "boolean") {
+      return `${label} permission "${key}" must be a boolean.`;
+    }
+  }
+  return null;
+}
+
+function validateNftDataFields(value: unknown, label: string): string | null {
+  const flagsErr = validatePermissionFlagsObject(
+    value,
+    NFT_PERMISSION_KEYS,
+    label
+  );
+  if (flagsErr) return flagsErr;
+  if (value === undefined) return null;
+  const obj = value as Record<string, unknown>;
+  if (obj.owner !== undefined && !isValidMinaAddress(obj.owner)) {
+    return `Invalid ${label} owner address.`;
+  }
+  if (obj.approved !== undefined && !isValidMinaAddress(obj.approved)) {
+    return `Invalid ${label} approved address.`;
+  }
+  if (
+    obj.id !== undefined &&
+    (typeof obj.id !== "string" ||
+      obj.id.length > 128 ||
+      obj.id.trim().length === 0)
+  ) {
+    return `Invalid ${label} ID.`;
+  }
+  if (
+    obj.version !== undefined &&
+    (typeof obj.version !== "number" ||
+      !Number.isSafeInteger(obj.version) ||
+      obj.version < 0)
+  ) {
+    return `Invalid ${label} version.`;
+  }
+  if (
+    obj.metadataVerificationKeyHash !== undefined &&
+    (typeof obj.metadataVerificationKeyHash !== "string" ||
+      obj.metadataVerificationKeyHash.trim().length === 0 ||
+      obj.metadataVerificationKeyHash.length > 256)
+  ) {
+    return `Invalid ${label} metadata verification key hash.`;
+  }
+  return null;
+}
+
+function validateCollectionDataFields(value: unknown): string | null {
+  const flagsErr = validatePermissionFlagsObject(
+    value,
+    COLLECTION_PERMISSION_KEYS,
+    "Collection"
+  );
+  if (flagsErr) return flagsErr;
+  if (value === undefined) return null;
+  const obj = value as Record<string, unknown>;
+  if (
+    obj.royaltyFee !== undefined &&
+    (typeof obj.royaltyFee !== "number" ||
+      !Number.isFinite(obj.royaltyFee) ||
+      obj.royaltyFee < 0 ||
+      obj.royaltyFee > 100000)
+  ) {
+    return "Invalid collection royalty fee.";
+  }
+  if (
+    obj.transferFee !== undefined &&
+    (typeof obj.transferFee !== "number" ||
+      !Number.isFinite(obj.transferFee) ||
+      obj.transferFee < 0)
+  ) {
+    return "Invalid collection transfer fee.";
+  }
+  return null;
 }
 
 function serializedByteLength(value: unknown): number | null {
@@ -149,7 +262,17 @@ function validateTraitsList<T extends Record<string, unknown>>(
 
 let configuredKey: string | undefined;
 
-function ensureApiConfig(): { ok: true } | { ok: false; error: string } {
+function resolveApiBaseUrl(chain: "mina:mainnet" | "mina:devnet"): string {
+  const custom = process.env.MINATOKENS_API_URL?.trim();
+  if (custom) return custom.replace(/\/+$/, "");
+  return chain === "mina:devnet"
+    ? "https://devnet.minatokens.com/api/v1"
+    : "https://minatokens.com/api/v1";
+}
+
+function ensureApiConfig():
+  | { ok: true; apiKey: string; baseUrl: string }
+  | { ok: false; error: string } {
   const apiKey = process.env.MINATOKENS_JWT_KEY?.trim();
   if (!apiKey) {
     return { ok: false, error: "Backend API is not configured." };
@@ -166,7 +289,7 @@ function ensureApiConfig(): { ok: true } | { ok: false; error: string } {
     });
     configuredKey = cacheKey;
   }
-  return { ok: true };
+  return { ok: true, apiKey, baseUrl: resolveApiBaseUrl(chain) };
 }
 
 export interface ApiActionError {
@@ -459,6 +582,57 @@ export async function buildCollectionLaunchTransaction(
     };
   }
 
+  const masterDataTypeErr = validateNftDataFields(
+    params.masterNFT?.data,
+    "Master NFT"
+  );
+  if (masterDataTypeErr) {
+    return {
+      success: false,
+      error: masterDataTypeErr,
+      recoveryAction: "final_refusal",
+    };
+  }
+  const collectionDataTypeErr = validateCollectionDataFields(
+    params.collectionData
+  );
+  if (collectionDataTypeErr) {
+    return {
+      success: false,
+      error: collectionDataTypeErr,
+      recoveryAction: "final_refusal",
+    };
+  }
+  const normalizedMasterData = {
+    ...buildNftDataPayload({
+      nftPermissions: params.masterNFT?.data,
+      owner: params.masterNFT?.data?.owner ?? params.sender,
+    }),
+    ...(isValidMinaAddress(params.masterNFT?.data?.approved)
+      ? { approved: params.masterNFT?.data?.approved }
+      : {}),
+    ...(typeof params.masterNFT?.data?.version === "number" &&
+    Number.isSafeInteger(params.masterNFT.data.version) &&
+    params.masterNFT.data.version >= 0
+      ? { version: params.masterNFT.data.version }
+      : {}),
+  };
+  const masterPermCheck =
+    validateNftPermissionsCombination(normalizedMasterData);
+  if (!masterPermCheck.valid) {
+    return {
+      success: false,
+      error: masterPermCheck.error,
+      recoveryAction: "final_refusal",
+    };
+  }
+  const normalizedCollectionData = {
+    ...buildCollectionDataPayload(params.collectionData),
+    ...(typeof params.collectionData?.isPaused === "boolean"
+      ? { isPaused: params.collectionData.isPaused }
+      : {}),
+  };
+
   const normalizedMasterMeta = {
     ...masterMeta,
     name: masterMetaNameCheck.trimmed,
@@ -468,10 +642,12 @@ export async function buildCollectionLaunchTransaction(
   const normalizedParams: LaunchNftCollectionStandardAdminParams = {
     ...params,
     collectionName: collectionNameCheck.trimmed,
+    collectionData: normalizedCollectionData,
     ...(normalizedSymbol !== undefined ? { symbol: normalizedSymbol } : {}),
     masterNFT: {
       ...params.masterNFT,
       name: masterNameCheck.trimmed,
+      data: normalizedMasterData,
       metadata: normalizedMasterMeta,
     },
   };
@@ -698,6 +874,40 @@ export async function buildMintTransaction(
     };
   }
 
+  const nftDataTypeErr = validateNftDataFields(
+    params.nftMintParams?.data,
+    "NFT"
+  );
+  if (nftDataTypeErr) {
+    return {
+      success: false,
+      error: nftDataTypeErr,
+      recoveryAction: "final_refusal",
+    };
+  }
+  const normalizedNftData = {
+    ...buildNftDataPayload({
+      nftPermissions: params.nftMintParams?.data,
+      owner: params.nftMintParams?.data?.owner ?? params.sender,
+    }),
+    ...(isValidMinaAddress(params.nftMintParams?.data?.approved)
+      ? { approved: params.nftMintParams?.data?.approved }
+      : {}),
+    ...(typeof params.nftMintParams?.data?.version === "number" &&
+    Number.isSafeInteger(params.nftMintParams.data.version) &&
+    params.nftMintParams.data.version >= 0
+      ? { version: params.nftMintParams.data.version }
+      : {}),
+  };
+  const nftPermCheck = validateNftPermissionsCombination(normalizedNftData);
+  if (!nftPermCheck.valid) {
+    return {
+      success: false,
+      error: nftPermCheck.error,
+      recoveryAction: "final_refusal",
+    };
+  }
+
   const normalizedNftMeta = {
     ...nftMeta,
     name: nftMetaNameCheck.trimmed,
@@ -709,6 +919,7 @@ export async function buildMintTransaction(
     nftMintParams: {
       ...params.nftMintParams,
       name: nftMintNameCheck.trimmed,
+      data: normalizedNftData,
       metadata: normalizedNftMeta,
     },
   };
@@ -1532,7 +1743,7 @@ export async function getTokenHolders(params: {
 export async function storeNft(params: {
   nft: CmsnftData;
   signature: string;
-}): Promise<{ success: true } | ApiActionError> {
+}): Promise<{ success: true; id?: number } | ApiActionError> {
   const limit = await checkRateLimit("api:send");
   if (!limit.allowed) return makeRateLimitError("send", limit.reason);
 
@@ -1628,6 +1839,41 @@ export async function storeNft(params: {
       recoveryAction: "final_refusal",
     };
   }
+  const draftDataTypeErr = validateNftDataFields(
+    params.nft.nftData,
+    "Draft NFT"
+  );
+  if (draftDataTypeErr) {
+    return {
+      success: false,
+      error: draftDataTypeErr,
+      recoveryAction: "final_refusal",
+    };
+  }
+  const draftPermCheck = validateNftPermissionsCombination(
+    resolveNftPermissionFlags(params.nft.nftData)
+  );
+  if (!draftPermCheck.valid) {
+    return {
+      success: false,
+      error: draftPermCheck.error,
+      recoveryAction: "final_refusal",
+    };
+  }
+
+  const storeSigCheck = validateCmsStoreSignatureEnvelope({
+    signature: params.signature,
+    collectionAddress: params.nft.collectionAddress,
+    nftName: params.nft.name,
+    nft: params.nft,
+  });
+  if (!storeSigCheck.valid) {
+    return {
+      success: false,
+      error: storeSigCheck.error,
+      recoveryAction: "final_refusal",
+    };
+  }
 
   const cfg = ensureApiConfig();
   if (!cfg.ok) {
@@ -1651,7 +1897,16 @@ export async function storeNft(params: {
         fallbackMessage: "Could not save draft NFT.",
       });
     }
-    return { success: true };
+    const parsedReply = parseCmsStoreReply(result.data);
+    if (!parsedReply.success) {
+      return makeCallError({
+        callKind: "send",
+        response: result.response,
+        error: result.data,
+        fallbackMessage: "Could not save draft NFT.",
+      });
+    }
+    return parsedReply;
   } catch (error: unknown) {
     return makeCallError({
       callKind: "send",
@@ -1755,6 +2010,159 @@ export async function readNft(params: {
       callKind: "read",
       error,
       fallbackMessage: "Could not read saved draft NFTs.",
+    });
+  }
+}
+
+export async function deleteNft(params: {
+  collectionAddress: string;
+  id: number;
+  signature: string;
+}): Promise<
+  | {
+      success: true;
+      deleted?: number;
+    }
+  | ApiActionError
+> {
+  const limit = await checkRateLimit("api:send");
+  if (!limit.allowed) return makeRateLimitError("send", limit.reason);
+
+  if (!isPlainObject(params) || !isValidMinaAddress(params.collectionAddress)) {
+    return {
+      success: false,
+      error: "Invalid collection address.",
+      recoveryAction: "final_refusal",
+    };
+  }
+  const validId = extractPositiveDraftId(params.id);
+  if (validId === undefined) {
+    return {
+      success: false,
+      error: "Invalid draft ID.",
+      recoveryAction: "final_refusal",
+    };
+  }
+  if (
+    typeof params.signature !== "string" ||
+    utf8ByteLength(params.signature) > MAX_SIGNATURE_BYTES
+  ) {
+    return {
+      success: false,
+      error: "A valid wallet signature is required to delete a saved draft.",
+      recoveryAction: "final_refusal",
+    };
+  }
+  const sigCheck = validateCmsDeleteSignatureEnvelope({
+    signature: params.signature,
+    collectionAddress: params.collectionAddress,
+    id: validId,
+  });
+  if (!sigCheck.valid) {
+    return {
+      success: false,
+      error: sigCheck.error,
+      recoveryAction: "final_refusal",
+    };
+  }
+
+  const cfg = ensureApiConfig();
+  if (!cfg.ok) {
+    return {
+      success: false,
+      error: cfg.error,
+      recoveryAction: "final_refusal",
+    };
+  }
+
+  try {
+    const response = await fetch(`${cfg.baseUrl}/nft/cms/delete`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-api-key": cfg.apiKey,
+      },
+      body: JSON.stringify({
+        collectionAddress: params.collectionAddress,
+        id: validId,
+        signature: params.signature,
+      }),
+      cache: "no-store",
+      signal: AbortSignal.timeout(15_000),
+    });
+
+    const contentType = (
+      response.headers.get("content-type") ?? ""
+    ).toLowerCase();
+    let parsed: unknown;
+    if (contentType.includes("application/json")) {
+      try {
+        parsed = await response.json();
+      } catch {
+        parsed = undefined;
+      }
+    }
+
+    if (!response.ok) {
+      if (response.status === 404 && parsed === undefined) {
+        return {
+          success: false,
+          error: "Deleting saved drafts is not enabled on the API server yet.",
+          recoveryAction: "final_refusal",
+        };
+      }
+      return makeCallError({
+        callKind: "send",
+        response,
+        error: parsed,
+        fallbackMessage: "Could not delete saved draft.",
+      });
+    }
+
+    if (response.status !== 204 && !isPlainObject(parsed)) {
+      return makeCallError({
+        callKind: "send",
+        response,
+        fallbackMessage: "Could not delete saved draft.",
+      });
+    }
+
+    if (isPlainObject(parsed)) {
+      const hasTruthyError =
+        parsed.error !== undefined &&
+        parsed.error !== null &&
+        parsed.error !== false &&
+        (typeof parsed.error !== "string" || parsed.error.trim().length > 0);
+      if (
+        ("success" in parsed && parsed.success !== true) ||
+        (parsed.success !== true && hasTruthyError)
+      ) {
+        return makeCallError({
+          callKind: "send",
+          response,
+          error: parsed,
+          fallbackMessage: "Could not delete saved draft.",
+        });
+      }
+    }
+
+    const deleted =
+      isPlainObject(parsed) &&
+      typeof parsed.deleted === "number" &&
+      Number.isSafeInteger(parsed.deleted) &&
+      parsed.deleted >= 0
+        ? parsed.deleted
+        : undefined;
+
+    return {
+      success: true,
+      ...(deleted !== undefined ? { deleted } : {}),
+    };
+  } catch (error: unknown) {
+    return makeCallError({
+      callKind: "send",
+      error,
+      fallbackMessage: "Could not delete saved draft.",
     });
   }
 }

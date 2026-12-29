@@ -1,12 +1,14 @@
 "use client";
 
-import { Download, RefreshCw, RotateCcw } from "lucide-react";
+import { Download, RefreshCw, RotateCcw, Trash2 } from "lucide-react";
 import Image from "next/image";
 import { useState } from "react";
 import { triggerTextDownload } from "@/components/launch/KeyBackupDialog";
 import { TimeLine, type TimeLineProps } from "@/components/timeline/TimeLine";
 import { Button } from "@/components/ui/button";
 import type { LaunchBackupArtifacts } from "@/context/launch";
+import { extractPositiveDraftId } from "@/lib/cms";
+import type { SourceDraftRef } from "@/lib/token";
 import { TokenPreview, type TokenPreviewProps } from "./TokenPreview";
 
 export interface TokenProgressProps extends TimeLineProps, TokenPreviewProps {
@@ -18,6 +20,13 @@ export interface TokenProgressProps extends TimeLineProps, TokenPreviewProps {
   canRetrySameSignedTx?: boolean;
   waitingJobId?: string | null;
   isActionBusy?: boolean;
+  sourceDraft?: SourceDraftRef;
+  draftDeleted?: boolean;
+  draftDeleteDismissed?: boolean;
+  deletingDraft?: boolean;
+  draftDeleteError?: string;
+  onDeleteDraft?: () => void;
+  onDismissDeleteDraft?: () => void;
   onRetrySameSignedTx?: () => void;
   onCheckJobAgain?: () => void;
   onTryAgainFresh?: () => void;
@@ -42,6 +51,13 @@ export function TokenProgress({
   canRetrySameSignedTx = false,
   waitingJobId = null,
   isActionBusy = false,
+  sourceDraft,
+  draftDeleted = false,
+  draftDeleteDismissed = false,
+  deletingDraft = false,
+  draftDeleteError,
+  onDeleteDraft,
+  onDismissDeleteDraft,
   onRetrySameSignedTx,
   onCheckJobAgain,
   onTryAgainFresh,
@@ -182,6 +198,71 @@ export function TokenProgress({
                 </Button>
               )}
             </div>
+
+            {isCompleted &&
+              mintType === "nft" &&
+              sourceDraft &&
+              extractPositiveDraftId(sourceDraft.cmsId) !== undefined &&
+              draftDeleted && (
+                <div
+                  role="status"
+                  className="mt-4 rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-xs font-medium text-emerald-900 dark:border-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-200"
+                >
+                  Saved draft &ldquo;{sourceDraft.nftName || name}&rdquo; has
+                  been deleted from the server.
+                </div>
+              )}
+
+            {isCompleted &&
+              mintType === "nft" &&
+              sourceDraft &&
+              extractPositiveDraftId(sourceDraft.cmsId) !== undefined &&
+              !draftDeleted &&
+              !draftDeleteDismissed &&
+              onDeleteDraft && (
+                <div className="mt-4 space-y-3 rounded-xl border border-jacarta-200 bg-white p-4 text-sm text-jacarta-700 dark:border-jacarta-600 dark:bg-jacarta-800 dark:text-jacarta-100">
+                  <p className="font-medium">
+                    Your NFT is minted. Do you want to delete the saved draft
+                    &ldquo;{sourceDraft.nftName || name}&rdquo;?
+                  </p>
+                  <p className="text-xs text-jacarta-500 dark:text-jacarta-300">
+                    Saved drafts stay in your collection list (including any
+                    private traits) until you remove them. Deleting asks Auro
+                    Wallet for one signature.
+                  </p>
+                  {draftDeleteError && (
+                    <p
+                      role="alert"
+                      className="text-xs font-medium text-red-700 dark:text-red-300"
+                    >
+                      {draftDeleteError}
+                    </p>
+                  )}
+                  <div className="flex flex-wrap gap-2">
+                    <Button
+                      variant="destructive"
+                      size="sm"
+                      disabled={deletingDraft}
+                      onClick={onDeleteDraft}
+                    >
+                      <Trash2 className="h-4 w-4" aria-hidden="true" />
+                      {deletingDraft
+                        ? "Deleting saved draft..."
+                        : "Delete saved draft"}
+                    </Button>
+                    {onDismissDeleteDraft && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={deletingDraft}
+                        onClick={onDismissDeleteDraft}
+                      >
+                        Keep draft
+                      </Button>
+                    )}
+                  </div>
+                </div>
+              )}
 
             {confirmDismissWaiting && canDismissUnresolved && (
               <div
