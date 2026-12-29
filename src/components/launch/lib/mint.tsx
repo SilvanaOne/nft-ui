@@ -24,7 +24,12 @@ import {
 } from "@/lib/api-errors";
 import { getChainId } from "@/lib/chain";
 import { log } from "@/lib/log";
-import type { LaunchCollectionData } from "@/lib/token";
+import {
+  type LaunchCollectionData,
+  buildCollectionDataPayload,
+  buildNftDataPayload,
+  validateNftPermissionsCombination,
+} from "@/lib/token";
 import { truncateUtf8Bytes } from "@/lib/validation";
 import { getAuroProvider } from "@/lib/wallet";
 import {
@@ -111,27 +116,36 @@ export async function mintNFT(params: {
 
     if (mintType === "collection") {
       const collectionName = data.name.trim();
+      const masterNftData = buildNftDataPayload({
+        nftPermissions: data.nftPermissions,
+        owner: sender,
+      });
+      const permCheck = validateNftPermissionsCombination(masterNftData);
+      if (!permCheck.valid) {
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: "error",
+            content: permCheck.error,
+            status: "error",
+          },
+        });
+        return {
+          success: false,
+          error: permCheck.error,
+          signedByUser: false,
+        };
+      }
       const collectionLaunchParams: LaunchNftCollectionStandardAdminParams = {
         txType: "nft:launch",
         collectionName,
-        collectionData: {
-          ...(data.collectionPermissions ?? {}),
-          transferFee: data.collectionPermissions?.transferFee
-            ? Number(data.collectionPermissions.transferFee)
-            : undefined,
-        },
+        collectionData: buildCollectionDataPayload(data.collectionPermissions),
         sender,
         adminContract: "standard",
         symbol: symbol.trim() || "NFT",
         masterNFT: {
           name: collectionName,
-          data: {
-            ...(data.nftPermissions ?? {}),
-            owner: sender,
-            id: data.nftPermissions?.id
-              ? data.nftPermissions.id.toString()
-              : undefined,
-          },
+          data: masterNftData,
           metadata: {
             name: collectionName,
             image,
@@ -181,6 +195,26 @@ export async function mintNFT(params: {
       }
 
       const trimmedNftName = data.name.trim();
+      const nftData = buildNftDataPayload({
+        nftPermissions: data.nftPermissions,
+        owner: sender,
+      });
+      const permCheck = validateNftPermissionsCombination(nftData);
+      if (!permCheck.valid) {
+        updateTimelineItem({
+          groupId,
+          update: {
+            lineId: "error",
+            content: permCheck.error,
+            status: "error",
+          },
+        });
+        return {
+          success: false,
+          error: permCheck.error,
+          signedByUser: false,
+        };
+      }
       const mintParams: NftMintTransactionParams = {
         txType: "nft:mint",
         memo: truncateUtf8Bytes(`mint NFT ${trimmedNftName}`, 32),
@@ -188,13 +222,7 @@ export async function mintNFT(params: {
         collectionAddress: data.collectionAddress,
         nftMintParams: {
           name: trimmedNftName,
-          data: {
-            ...(data.nftPermissions ?? {}),
-            owner: sender,
-            id: data.nftPermissions?.id
-              ? data.nftPermissions.id.toString()
-              : undefined,
-          },
+          data: nftData,
           metadata: {
             name: trimmedNftName,
             image,

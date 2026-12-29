@@ -2,6 +2,7 @@
 
 import type React from "react";
 import { useCallback, useEffect, useRef, useState } from "react";
+import { toast } from "react-toastify";
 import {
   KeyBackupDialog,
   type KeyBackupOutcome,
@@ -23,7 +24,9 @@ import {
 import { proveTransaction } from "@/lib/api";
 import { LOST_OUTCOME_WARNING } from "@/lib/api-errors";
 import { explorerAccountUrl, explorerTransactionUrl } from "@/lib/chain";
-import type { LaunchCollectionData } from "@/lib/token";
+import { extractPositiveDraftId } from "@/lib/cms";
+import { signAndDeleteDraft } from "@/lib/draft-delete";
+import type { LaunchCollectionData, SourceDraftRef } from "@/lib/token";
 import { LaunchForm } from "./LaunchForm";
 import { TokenProgress } from "./TokenProgress";
 import { finalizeProvedLaunch, launchNFT, stopCelebration } from "./lib/launch";
@@ -200,6 +203,23 @@ const LaunchToken: React.FC = () => {
     state.tokenData !== null || state.timelineItems.length > 0;
   const isMountedRef = useRef(true);
   const [isActionBusy, setIsActionBusy] = useState(false);
+  const [deletingMintedDraft, setDeletingMintedDraft] = useState(false);
+  const [mintedDraftDeleted, setMintedDraftDeleted] = useState(false);
+  const [mintedDraftDismissed, setMintedDraftDismissed] = useState(false);
+  const [mintedDraftError, setMintedDraftError] = useState<string | undefined>(
+    undefined
+  );
+  const draftDeleteGenRef = useRef(0);
+  const deletingMintedDraftRef = useRef(false);
+
+  const resetMintedDraftPrompt = useCallback(() => {
+    draftDeleteGenRef.current += 1;
+    deletingMintedDraftRef.current = false;
+    setDeletingMintedDraft(false);
+    setMintedDraftDeleted(false);
+    setMintedDraftDismissed(false);
+    setMintedDraftError(undefined);
+  }, []);
 
   // Cancel pending key-backup dialog, polling, and active confetti cleanly if component unmounts
   useEffect(() => {
@@ -421,6 +441,16 @@ const LaunchToken: React.FC = () => {
     let effectCancelled = false;
     inFlightRef.current = true;
     setIsInFlight(true);
+    const hydratedSourceDraft: SourceDraftRef | undefined =
+      persisted.mintType === "nft" && persisted.sourceDraftId !== undefined
+        ? {
+            collectionAddress: persisted.collectionAddress,
+            cmsId: persisted.sourceDraftId,
+            ...(persisted.sourceDraftName
+              ? { nftName: persisted.sourceDraftName }
+              : {}),
+          }
+        : undefined;
     void finalizeProvedLaunch({
       jobId: persisted.jobId,
       mintType: persisted.mintType,
@@ -430,6 +460,7 @@ const LaunchToken: React.FC = () => {
       name: persisted.name,
       symbol: persisted.symbol,
       imageURL: persisted.imageURL,
+      sourceDraft: hydratedSourceDraft,
       initialTxHash: persisted.txHash,
       updateTimelineItem,
       setCollectionAddress,
@@ -501,6 +532,7 @@ const LaunchToken: React.FC = () => {
       if (persisted?.status === "completed") {
         clearPersistedLaunchProgress();
       } else if (!persisted) {
+        resetMintedDraftPrompt();
         dispatch({ type: "RESET_LAUNCH", payload: { keepFormData: false } });
       }
     };
@@ -508,11 +540,12 @@ const LaunchToken: React.FC = () => {
     return () => {
       window.removeEventListener("pageshow", handlePageShow);
     };
-  }, [dispatch, state.isCompleted]);
+  }, [dispatch, resetMintedDraftPrompt, state.isCompleted]);
 
   const handleLaunchButtonClick = (data: LaunchCollectionData) => {
     if (inFlightRef.current || state.isInFlight) return;
     inFlightRef.current = true;
+    resetMintedDraftPrompt();
     clearPersistedLaunchProgress();
     dispatch({ type: "RESET_LAUNCH", payload: { keepFormData: false } });
     dispatch({ type: "SET_TOKEN_DATA", payload: data });
@@ -642,6 +675,12 @@ const LaunchToken: React.FC = () => {
           name: state.tokenData.name,
           symbol: state.tokenData.symbol,
           imageURL: state.tokenData.imageURL,
+          ...(state.tokenData.sourceDraft?.cmsId !== undefined
+            ? { sourceDraftId: state.tokenData.sourceDraft.cmsId }
+            : {}),
+          ...(state.tokenData.sourceDraft?.nftName
+            ? { sourceDraftName: state.tokenData.sourceDraft.nftName }
+            : {}),
           status: "proving",
         });
       }
@@ -658,6 +697,7 @@ const LaunchToken: React.FC = () => {
         name: state.tokenData.name,
         symbol: state.tokenData.symbol,
         imageURL: state.tokenData.imageURL,
+        sourceDraft: state.tokenData.sourceDraft,
         updateTimelineItem,
         setCollectionAddress,
         setTokenAddress,
@@ -689,6 +729,12 @@ const LaunchToken: React.FC = () => {
             name: state.tokenData.name,
             symbol: state.tokenData.symbol,
             imageURL: state.tokenData.imageURL,
+            ...(state.tokenData.sourceDraft?.cmsId !== undefined
+              ? { sourceDraftId: state.tokenData.sourceDraft.cmsId }
+              : {}),
+            ...(state.tokenData.sourceDraft?.nftName
+              ? { sourceDraftName: state.tokenData.sourceDraft.nftName }
+              : {}),
             status: "unknown_outcome",
             lastError: LOST_OUTCOME_WARNING,
           });
@@ -740,6 +786,7 @@ const LaunchToken: React.FC = () => {
         name: state.tokenData.name,
         symbol: state.tokenData.symbol,
         imageURL: state.tokenData.imageURL,
+        sourceDraft: state.tokenData.sourceDraft,
         initialTxHash: state.txHash || undefined,
         updateTimelineItem,
         setCollectionAddress,
@@ -778,14 +825,82 @@ const LaunchToken: React.FC = () => {
 
   const handleTryAgainFresh = () => {
     if (inFlightRef.current || state.isInFlight) return;
+    resetMintedDraftPrompt();
     clearPersistedLaunchProgress();
     dispatch({ type: "RESET_LAUNCH", payload: { keepFormData: true } });
   };
 
   const handleCreateAnother = () => {
     if (inFlightRef.current || state.isInFlight) return;
+    resetMintedDraftPrompt();
     clearPersistedLaunchProgress();
     dispatch({ type: "RESET_LAUNCH", payload: { keepFormData: false } });
+  };
+
+  // D3/E1/E2: Offer signed ID-based deletion of the saved draft after a successful NFT mint
+  const handleDeleteMintedDraft = async () => {
+    const sourceDraft = state.tokenData?.sourceDraft;
+    const validDraftId = sourceDraft
+      ? extractPositiveDraftId(sourceDraft.cmsId)
+      : undefined;
+    if (
+      !sourceDraft ||
+      validDraftId === undefined ||
+      !state.isCompleted ||
+      deletingMintedDraftRef.current ||
+      deletingMintedDraft ||
+      mintedDraftDeleted
+    ) {
+      return;
+    }
+
+    const myGen = ++draftDeleteGenRef.current;
+    deletingMintedDraftRef.current = true;
+    setDeletingMintedDraft(true);
+    setMintedDraftError(undefined);
+
+    try {
+      const result = await signAndDeleteDraft({
+        collectionAddress: sourceDraft.collectionAddress,
+        id: validDraftId,
+        nftName: sourceDraft.nftName,
+        expectedAccount: state.senderAddress || undefined,
+        isCancelled: () =>
+          !isMountedRef.current || draftDeleteGenRef.current !== myGen,
+      });
+
+      if (!isMountedRef.current || draftDeleteGenRef.current !== myGen) return;
+
+      if (result.status === "cancelled") return;
+
+      if (result.status === "account_changed") {
+        setMintedDraftError(
+          "Switch Auro Wallet back to the account that created this draft to delete it."
+        );
+        return;
+      }
+
+      if (result.status === "error") {
+        setMintedDraftError(result.error);
+        return;
+      }
+
+      setMintedDraftDeleted(true);
+      setMintedDraftError(undefined);
+      clearPersistedLaunchProgress();
+      toast.success(
+        result.deleted === 0
+          ? "Saved draft was already removed from the server."
+          : "Saved draft deleted."
+      );
+    } finally {
+      if (draftDeleteGenRef.current === myGen) {
+        deletingMintedDraftRef.current = false;
+        if (isMountedRef.current) {
+          setDeletingMintedDraft(false);
+        }
+      }
+    }
   };
 
   const showingProgress =
@@ -819,6 +934,22 @@ const LaunchToken: React.FC = () => {
           canRetrySameSignedTx={state.retrySignedPayload !== null}
           waitingJobId={state.waitingJobId}
           isActionBusy={isActionBusy || state.isInFlight}
+          sourceDraft={
+            state.tokenData.mintType === "nft"
+              ? state.tokenData.sourceDraft
+              : undefined
+          }
+          draftDeleted={mintedDraftDeleted}
+          draftDeleteDismissed={mintedDraftDismissed}
+          deletingDraft={deletingMintedDraft}
+          draftDeleteError={mintedDraftError}
+          onDeleteDraft={() => {
+            void handleDeleteMintedDraft();
+          }}
+          onDismissDeleteDraft={() => {
+            setMintedDraftDismissed(true);
+            setMintedDraftError(undefined);
+          }}
           onRetrySameSignedTx={() => {
             void handleRetrySameSignedTx();
           }}

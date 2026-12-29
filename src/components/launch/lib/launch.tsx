@@ -19,7 +19,7 @@ import {
 import { explorerAccountUrl, getChain } from "@/lib/chain";
 import { ensureIpfsImageUrl } from "@/lib/ipfs-client";
 import { log } from "@/lib/log";
-import type { LaunchCollectionData } from "@/lib/token";
+import type { LaunchCollectionData, SourceDraftRef } from "@/lib/token";
 import { toSafeHttpsUrl } from "@/lib/validation";
 import { connectWallet, getWalletInfo } from "@/lib/wallet";
 import {
@@ -86,6 +86,7 @@ export async function finalizeProvedLaunch(params: {
   name?: string;
   symbol?: string;
   imageURL?: string;
+  sourceDraft?: SourceDraftRef;
   initialTxHash?: string;
   updateTimelineItem: UpdateTimelineItemFunction;
   setCollectionAddress: (addr: string) => void;
@@ -106,6 +107,7 @@ export async function finalizeProvedLaunch(params: {
     name,
     symbol,
     imageURL,
+    sourceDraft,
     initialTxHash,
     updateTimelineItem,
     setCollectionAddress,
@@ -141,6 +143,10 @@ export async function finalizeProvedLaunch(params: {
       name,
       symbol: symbol || "NFT",
       imageURL,
+      ...(sourceDraft?.cmsId !== undefined
+        ? { sourceDraftId: sourceDraft.cmsId }
+        : {}),
+      ...(sourceDraft?.nftName ? { sourceDraftName: sourceDraft.nftName } : {}),
       status,
       lastError,
     });
@@ -529,6 +535,7 @@ export async function launchNFT(params: {
       name,
       symbol: data.symbol,
       imageURL: finalImageUrl,
+      sourceDraft: data.sourceDraft,
       updateTimelineItem,
       setCollectionAddress,
       setTokenAddress,

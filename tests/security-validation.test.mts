@@ -2,14 +2,31 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { describe, it } from "node:test";
 import {
+  CMS_DELETE_ACTION,
   CMS_READ_SIGNATURE_TTL_MS,
+  buildCmsDeleteMessage,
   buildCmsReadMessage,
   cmsStoreNFT,
+  createSavedDraftEntry,
   isCmsReadSignatureValidFor,
+  parseCmsStoreReply,
+  serializeCmsDeleteSignature,
   serializeCmsReadSignature,
+  toSavedDraftEntries,
+  validateCmsDeleteSignatureEnvelope,
   validateCmsReadSignatureEnvelope,
+  validateCmsStoreSignatureEnvelope,
 } from "../src/lib/cms.ts";
-import { CollectionPermissions, NftPermissions } from "../src/lib/token.ts";
+import {
+  CollectionPermissions,
+  DEFAULT_COLLECTION_PERMISSIONS,
+  DEFAULT_NFT_PERMISSIONS,
+  NftPermissions,
+  buildCollectionDataPayload,
+  buildNftDataPayload,
+  resolveNftPermissionFlags,
+  validateNftPermissionsCombination,
+} from "../src/lib/token.ts";
 import {
   MAX_FIELD_STRING_BYTES,
   MAX_SYMBOL_BYTES,
@@ -574,5 +591,678 @@ describe("validation helpers", () => {
       isCmsReadSignatureValidFor(cached, VALID_ADDR_B, VALID_ADDR_A, expiry - 10_000),
       false
     );
+  });
+
+  it("sends identical explicit permissions whether the permissions window was opened or not (D1)", () => {
+    const validPinata =
+      "https://gateway.pinata.cloud/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+
+    // Single source of truth defaults: canPause, canTransfer, canApprove are true; all others false
+    assert.deepEqual(DEFAULT_NFT_PERMISSIONS, {
+      canChangeOwnerByProof: false,
+      canTransfer: true,
+      canApprove: true,
+      canChangeMetadata: false,
+      canChangeStorage: false,
+      canChangeName: false,
+      canChangeMetadataVerificationKeyHash: false,
+      canPause: true,
+      isPaused: false,
+      requireOwnerAuthorizationToUpgrade: false,
+    });
+    assert.deepEqual(DEFAULT_COLLECTION_PERMISSIONS, {
+      requireTransferApproval: false,
+      mintingIsLimited: false,
+    });
+
+    // Simulate a permissions window opened and saved without any changes
+    const savedUnchangedNft = new NftPermissions({
+      ...resolveNftPermissionFlags(undefined),
+    });
+    const savedUnchangedCollection = new CollectionPermissions({
+      requireTransferApproval:
+        DEFAULT_COLLECTION_PERMISSIONS.requireTransferApproval,
+    });
+    assert.equal(savedUnchangedNft.isDefault(), true);
+    assert.equal(savedUnchangedCollection.isDefault(), true);
+    assert.equal(new NftPermissions({ canPause: false }).isDefault(), false);
+
+    // Master NFT / individual NFT payload: unsaved form vs saved-unchanged form
+    const unsavedNftPayload = buildNftDataPayload({
+      nftPermissions: undefined,
+      owner: VALID_ADDR_B,
+    });
+    const savedUnchangedNftPayload = buildNftDataPayload({
+      nftPermissions: savedUnchangedNft,
+      owner: VALID_ADDR_B,
+    });
+    assert.deepEqual(unsavedNftPayload, savedUnchangedNftPayload);
+    assert.equal(unsavedNftPayload.canPause, true);
+    assert.equal(unsavedNftPayload.canTransfer, true);
+    assert.equal(unsavedNftPayload.canApprove, true);
+    assert.equal(unsavedNftPayload.isPaused, false);
+    assert.equal(unsavedNftPayload.owner, VALID_ADDR_B);
+
+    // Collection permissions payload: unsaved form vs saved-unchanged form
+    const unsavedCollectionPayload = buildCollectionDataPayload(undefined);
+    const savedUnchangedCollectionPayload = buildCollectionDataPayload(
+      savedUnchangedCollection
+    );
+    assert.deepEqual(unsavedCollectionPayload, savedUnchangedCollectionPayload);
+    assert.equal(unsavedCollectionPayload.requireTransferApproval, false);
+    assert.equal(unsavedCollectionPayload.mintingIsLimited, false);
+
+    // Draft CMS payload: unsaved form vs saved-unchanged form
+    const draftUnsaved = cmsStoreNFT({
+      data: {
+        symbol: "NFT",
+        mintType: "nft",
+        collectionAddress: VALID_ADDR_A,
+        name: "Default Perms Draft",
+        imageURL: validPinata,
+        adminAddress: VALID_ADDR_B,
+        traits: [],
+        nftPermissions: undefined,
+        collectionPermissions: undefined,
+      },
+    });
+    const draftSavedUnchanged = cmsStoreNFT({
+      data: {
+        symbol: "NFT",
+        mintType: "nft",
+        collectionAddress: VALID_ADDR_A,
+        name: "Default Perms Draft",
+        imageURL: validPinata,
+        adminAddress: VALID_ADDR_B,
+        traits: [],
+        nftPermissions: savedUnchangedNft,
+        collectionPermissions: savedUnchangedCollection,
+      },
+    });
+    assert.equal(draftUnsaved.success, true);
+    assert.equal(draftSavedUnchanged.success, true);
+    if (draftUnsaved.success && draftSavedUnchanged.success) {
+      assert.deepEqual(draftUnsaved.nft, draftSavedUnchanged.nft);
+      assert.equal(draftUnsaved.nft.nftData?.canPause, true);
+    }
+
+    // Refuse isPaused: true with canPause: false everywhere
+    assert.equal(
+      validateNftPermissionsCombination({ isPaused: true, canPause: false })
+        .valid,
+      false
+    );
+    assert.equal(
+      validateNftPermissionsCombination({ isPaused: true, canPause: true })
+        .valid,
+      true
+    );
+    assert.equal(
+      validateNftPermissionsCombination({ isPaused: false, canPause: false })
+        .valid,
+      true
+    );
+    assert.equal(
+      validateNftPermissionsCombination({ isPaused: false, canPause: true })
+        .valid,
+      true
+    );
+
+    const invalidPausedDraft = cmsStoreNFT({
+      data: {
+        symbol: "NFT",
+        mintType: "nft",
+        collectionAddress: VALID_ADDR_A,
+        name: "Stuck Paused NFT",
+        imageURL: validPinata,
+        adminAddress: VALID_ADDR_B,
+        traits: [],
+        nftPermissions: new NftPermissions({
+          isPaused: true,
+          canPause: false,
+        }),
+      },
+    });
+    assert.equal(invalidPausedDraft.success, false);
+
+    // JSON null fields do not serialize into "null" / 0 or break isDefault()
+    const fromNullFields = new NftPermissions({
+      owner: null as unknown as undefined,
+      id: null as unknown as undefined,
+      metadataVerificationKeyHash: null as unknown as undefined,
+    });
+    assert.equal(fromNullFields.isDefault(), true);
+    const payloadFromNulls = buildNftDataPayload({
+      nftPermissions: {
+        owner: null as unknown as undefined,
+        id: null as unknown as undefined,
+        metadataVerificationKeyHash: null as unknown as undefined,
+      },
+    });
+    assert.equal("owner" in payloadFromNulls, false);
+    assert.equal("id" in payloadFromNulls, false);
+    assert.equal("metadataVerificationKeyHash" in payloadFromNulls, false);
+    const colPayloadFromNulls = buildCollectionDataPayload({
+      royaltyFee: null as unknown as undefined,
+      transferFee: null as unknown as undefined,
+    });
+    assert.equal("royaltyFee" in colPayloadFromNulls, false);
+    assert.equal("transferFee" in colPayloadFromNulls, false);
+
+    // Reject whitespace/boolean/negative fees and empty owner/hash strings
+    const payloadFromEmptyStrings = buildNftDataPayload({
+      nftPermissions: {
+        owner: "   ",
+        metadataVerificationKeyHash: "   ",
+      },
+      owner: "   ",
+    });
+    assert.equal("owner" in payloadFromEmptyStrings, false);
+    assert.equal("metadataVerificationKeyHash" in payloadFromEmptyStrings, false);
+    const colPayloadFromInvalidFees = buildCollectionDataPayload({
+      royaltyFee: -1,
+      transferFee: "   ",
+    });
+    assert.equal("royaltyFee" in colPayloadFromInvalidFees, false);
+    assert.equal("transferFee" in colPayloadFromInvalidFees, false);
+    const colPayloadFromBoolFee = buildCollectionDataPayload({
+      transferFee: true as unknown as number,
+    });
+    assert.equal("transferFee" in colPayloadFromBoolFee, false);
+
+    // Reject hex / scientific transferFee strings and never crash or coerce object/boolean id values
+    const colPayloadFromHexFee = buildCollectionDataPayload({
+      transferFee: "0x10",
+    });
+    assert.equal("transferFee" in colPayloadFromHexFee, false);
+    const colPayloadFromSciFee = buildCollectionDataPayload({
+      transferFee: "1e5",
+    });
+    assert.equal("transferFee" in colPayloadFromSciFee, false);
+    const colPayloadFromValidFee = buildCollectionDataPayload({
+      transferFee: "1.5",
+      royaltyFee: 1000,
+    });
+    assert.equal(colPayloadFromValidFee.transferFee, 1.5);
+    assert.equal(colPayloadFromValidFee.royaltyFee, 1000);
+
+    for (const badId of [
+      { toString: null },
+      {},
+      [],
+      true,
+      "   ",
+    ] as unknown as string[]) {
+      const payloadFromBadId = buildNftDataPayload({
+        nftPermissions: { id: badId },
+      });
+      assert.equal("id" in payloadFromBadId, false);
+    }
+    const payloadFromBigIntId = buildNftDataPayload({
+      nftPermissions: { id: BigInt(42) },
+    });
+    assert.equal(payloadFromBigIntId.id, "42");
+  });
+
+  it("requires a positive integer draft ID for deletion, blocks cross-endpoint replay, and keeps storeNft ID on list entries (D3 & E1)", () => {
+    const now = 1_767_000_000_000;
+    const expiry = now + CMS_READ_SIGNATURE_TTL_MS;
+
+    const deleteMsg = buildCmsDeleteMessage({
+      collectionAddress: VALID_ADDR_A,
+      id: 42,
+      nftName: "Crystal Star Tree",
+      expiry,
+    });
+    assert.deepEqual(JSON.parse(deleteMsg), {
+      action: CMS_DELETE_ACTION,
+      collectionAddress: VALID_ADDR_A,
+      id: 42,
+      nftName: "Crystal Star Tree",
+      expiry,
+    });
+
+    const deleteSig = serializeCmsDeleteSignature({
+      message: deleteMsg,
+      expiry,
+      publicKey: VALID_ADDR_B,
+      field: "11111",
+      scalar: "22222",
+    });
+
+    // Valid delete envelope with informational nftName passes
+    assert.deepEqual(
+      validateCmsDeleteSignatureEnvelope({
+        signature: deleteSig,
+        collectionAddress: VALID_ADDR_A,
+        id: 42,
+        now,
+      }),
+      { valid: true }
+    );
+
+    // Valid delete envelope without nftName (e.g. legacy >30-byte name) also passes
+    const idOnlyMsg = buildCmsDeleteMessage({
+      collectionAddress: VALID_ADDR_A,
+      id: 42,
+      expiry,
+    });
+    const idOnlySig = serializeCmsDeleteSignature({
+      message: idOnlyMsg,
+      expiry,
+      publicKey: VALID_ADDR_B,
+      field: "33333",
+      scalar: "44444",
+    });
+    assert.deepEqual(
+      validateCmsDeleteSignatureEnvelope({
+        signature: idOnlySig,
+        collectionAddress: VALID_ADDR_A,
+        id: 42,
+        now,
+      }),
+      { valid: true }
+    );
+
+    // E1: Refuse any delete message or signature without a positive integer draft ID (even when nftName is present)
+    for (const badId of [
+      undefined,
+      0,
+      -1,
+      1.5,
+      Number.NaN,
+      "42",
+    ] as unknown as number[]) {
+      assert.throws(() =>
+        buildCmsDeleteMessage({
+          collectionAddress: VALID_ADDR_A,
+          id: badId,
+          nftName: "Crystal Star Tree",
+          expiry,
+        })
+      );
+    }
+
+    const nameOnlyRawMsg = JSON.stringify({
+      action: CMS_DELETE_ACTION,
+      collectionAddress: VALID_ADDR_A,
+      nftName: "Crystal Star Tree",
+      expiry,
+    });
+    assert.throws(() =>
+      serializeCmsDeleteSignature({
+        message: nameOnlyRawMsg,
+        expiry,
+        publicKey: VALID_ADDR_B,
+        field: "11111",
+        scalar: "22222",
+      })
+    );
+    const forgedNameOnlyEnvelope = JSON.stringify({
+      data: nameOnlyRawMsg,
+      field: "11111",
+      scalar: "22222",
+      expiry,
+      publicKey: VALID_ADDR_B,
+    });
+    assert.equal(
+      validateCmsDeleteSignatureEnvelope({
+        signature: forgedNameOnlyEnvelope,
+        collectionAddress: VALID_ADDR_A,
+        id: 42,
+        now,
+      }).valid,
+      false
+    );
+    assert.equal(
+      validateCmsDeleteSignatureEnvelope({
+        signature: deleteSig,
+        collectionAddress: VALID_ADDR_A,
+        id: 0,
+        now,
+      }).valid,
+      false
+    );
+
+    // Reject mismatched draft ID, wrong collection, or expired delete signature
+    assert.equal(
+      validateCmsDeleteSignatureEnvelope({
+        signature: deleteSig,
+        collectionAddress: VALID_ADDR_A,
+        id: 99,
+        now,
+      }).valid,
+      false
+    );
+    assert.equal(
+      validateCmsDeleteSignatureEnvelope({
+        signature: deleteSig,
+        collectionAddress: VALID_ADDR_B,
+        id: 42,
+        now,
+      }).valid,
+      false
+    );
+    const expiredDelete = validateCmsDeleteSignatureEnvelope({
+      signature: deleteSig,
+      collectionAddress: VALID_ADDR_A,
+      id: 42,
+      now: expiry + 1,
+    });
+    assert.equal(expiredDelete.valid, false);
+    if (!expiredDelete.valid) {
+      assert.equal(expiredDelete.expired, true);
+    }
+
+    // Block cross-endpoint replay in BOTH directions:
+    // 1. A cms:read signature cannot be replayed on cms:delete
+    const readMsg = buildCmsReadMessage({
+      collectionAddress: VALID_ADDR_A,
+      expiry,
+    });
+    const readSig = serializeCmsReadSignature({
+      message: readMsg,
+      expiry,
+      publicKey: VALID_ADDR_B,
+      field: "55555",
+      scalar: "66666",
+    });
+    assert.equal(
+      validateCmsDeleteSignatureEnvelope({
+        signature: readSig,
+        collectionAddress: VALID_ADDR_A,
+        id: 42,
+        now,
+      }).valid,
+      false
+    );
+
+    // 2. A cms:delete signature cannot be replayed on cms:read
+    assert.equal(
+      validateCmsReadSignatureEnvelope({
+        signature: deleteSig,
+        collectionAddress: VALID_ADDR_A,
+        now,
+      }).valid,
+      false
+    );
+
+    // 3. cms:store signature validation blocks cms:read replay, cms:delete replay, payload tampering, and malformed envelopes
+    const validPinataForStore =
+      "https://gateway.pinata.cloud/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const storeDraftObj = {
+      collectionAddress: VALID_ADDR_A,
+      symbol: "NFT",
+      name: "Star Tree",
+      imageURL: validPinataForStore,
+      traits: [],
+    };
+    const validStoreMessage = JSON.stringify({
+      nft: storeDraftObj,
+      expiry,
+    });
+    const validStoreSig = JSON.stringify({
+      data: validStoreMessage,
+      field: "77777",
+      scalar: "88888",
+      expiry,
+      publicKey: VALID_ADDR_B,
+    });
+    assert.deepEqual(
+      validateCmsStoreSignatureEnvelope({
+        signature: validStoreSig,
+        collectionAddress: VALID_ADDR_A,
+        nftName: "Star Tree",
+        nft: storeDraftObj,
+        now,
+      }),
+      { valid: true }
+    );
+    // Tampering with signed NFT payload fields (e.g. imageURL) must fail deep-equality check
+    assert.equal(
+      validateCmsStoreSignatureEnvelope({
+        signature: validStoreSig,
+        collectionAddress: VALID_ADDR_A,
+        nftName: "Star Tree",
+        nft: {
+          ...storeDraftObj,
+          imageURL:
+            "https://gateway.pinata.cloud/ipfs/bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+        },
+        now,
+      }).valid,
+      false
+    );
+    // Block __proto__ substitution bypass, non-plain Date objects, and deeply nested recursion DoS
+    const protoBypassMsg = `{"nft":{"collectionAddress":${JSON.stringify(VALID_ADDR_A)},"name":"Star Tree","__proto__":{}},"expiry":${expiry}}`;
+    const protoBypassSig = JSON.stringify({
+      data: protoBypassMsg,
+      field: "77777",
+      scalar: "88888",
+      expiry,
+      publicKey: VALID_ADDR_B,
+    });
+    assert.equal(
+      validateCmsStoreSignatureEnvelope({
+        signature: protoBypassSig,
+        collectionAddress: VALID_ADDR_A,
+        nftName: "Star Tree",
+        nft: {
+          collectionAddress: VALID_ADDR_A,
+          name: "Star Tree",
+          imageURL: validPinataForStore,
+        },
+        now,
+      }).valid,
+      false
+    );
+    const dateMismatchMsg = JSON.stringify({
+      nft: {
+        collectionAddress: VALID_ADDR_A,
+        name: "Star Tree",
+        imageURL: validPinataForStore,
+        nftData: {},
+      },
+      expiry,
+    });
+    const dateMismatchSig = JSON.stringify({
+      data: dateMismatchMsg,
+      field: "77777",
+      scalar: "88888",
+      expiry,
+      publicKey: VALID_ADDR_B,
+    });
+    assert.equal(
+      validateCmsStoreSignatureEnvelope({
+        signature: dateMismatchSig,
+        collectionAddress: VALID_ADDR_A,
+        nftName: "Star Tree",
+        nft: {
+          collectionAddress: VALID_ADDR_A,
+          name: "Star Tree",
+          imageURL: validPinataForStore,
+          nftData: new Date("2026-01-01T00:00:00Z") as unknown as Record<
+            string,
+            never
+          >,
+        },
+        now,
+      }).valid,
+      false
+    );
+    const deepBrackets = `${"[".repeat(5000)}${"]".repeat(5000)}`;
+    const deepNestedNft = JSON.parse(
+      `{"collectionAddress":${JSON.stringify(VALID_ADDR_A)},"name":"Star Tree","extra":${deepBrackets}}`
+    );
+    const deepNestedSig = JSON.stringify({
+      data: JSON.stringify({ nft: deepNestedNft, expiry }),
+      field: "77777",
+      scalar: "88888",
+      expiry,
+      publicKey: VALID_ADDR_B,
+    });
+    assert.equal(
+      validateCmsStoreSignatureEnvelope({
+        signature: deepNestedSig,
+        collectionAddress: VALID_ADDR_A,
+        nftName: "Star Tree",
+        nft: deepNestedNft,
+        now,
+      }).valid,
+      false
+    );
+    // Block cms:read -> cms:store and cms:delete -> cms:store cross-endpoint replay
+    assert.equal(
+      validateCmsStoreSignatureEnvelope({
+        signature: readSig,
+        collectionAddress: VALID_ADDR_A,
+        nftName: "Star Tree",
+        now,
+      }).valid,
+      false
+    );
+    assert.equal(
+      validateCmsStoreSignatureEnvelope({
+        signature: deleteSig,
+        collectionAddress: VALID_ADDR_A,
+        nftName: "Crystal Star Tree",
+        now,
+      }).valid,
+      false
+    );
+    // Reject malformed envelopes, invalid collectionAddress, and fractional expiry across validators
+    for (const badSig of [
+      "null",
+      "[]",
+      "123",
+      "{}",
+      '{"data":123}',
+      '{"data":"null"}',
+      '{"data":"[]"}',
+    ]) {
+      assert.equal(
+        validateCmsStoreSignatureEnvelope({
+          signature: badSig,
+          collectionAddress: VALID_ADDR_A,
+          nftName: "Star Tree",
+          now,
+        }).valid,
+        false
+      );
+    }
+    const fractionalExpirySig = JSON.stringify({
+      data: JSON.stringify({
+        action: CMS_DELETE_ACTION,
+        collectionAddress: VALID_ADDR_A,
+        id: 42,
+        expiry: expiry + 0.5,
+      }),
+      field: "11111",
+      scalar: "22222",
+      expiry: expiry + 0.5,
+      publicKey: VALID_ADDR_B,
+    });
+    assert.equal(
+      validateCmsDeleteSignatureEnvelope({
+        signature: fractionalExpirySig,
+        collectionAddress: VALID_ADDR_A,
+        id: 42,
+        now,
+      }).valid,
+      false
+    );
+    assert.equal(
+      validateCmsReadSignatureEnvelope({
+        signature: readSig,
+        collectionAddress: "not-a-mina-address",
+        now,
+      }).valid,
+      false
+    );
+
+    // E1: The ID returned by storeNft() reaches the new entry in the saved drafts list
+    const validPinata =
+      "https://gateway.pinata.cloud/ipfs/QmYwAPJzv5CZsnA625s3Xf2nemtYgPpHdWEz79ojWnPbdG";
+    const builtDraft = cmsStoreNFT({
+      data: {
+        symbol: "NFT",
+        mintType: "nft",
+        collectionAddress: VALID_ADDR_A,
+        name: "Star Tree",
+        imageURL: validPinata,
+        adminAddress: VALID_ADDR_B,
+        traits: [],
+      },
+    });
+    assert.equal(builtDraft.success, true);
+    if (builtDraft.success) {
+      const storeReply = parseCmsStoreReply({ success: true, id: 113 });
+      assert.deepEqual(storeReply, { success: true, id: 113 });
+      assert.deepEqual(
+        parseCmsStoreReply({ success: false, error: "Rejected" }),
+        { success: false }
+      );
+      assert.deepEqual(parseCmsStoreReply({ success: null }), {
+        success: false,
+      });
+      assert.deepEqual(parseCmsStoreReply({ success: "false" }), {
+        success: false,
+      });
+      assert.deepEqual(parseCmsStoreReply({ error: "Rejected" }), {
+        success: false,
+      });
+      assert.deepEqual(
+        parseCmsStoreReply({ error: { message: "Forbidden" } }),
+        { success: false }
+      );
+      assert.deepEqual(parseCmsStoreReply({ error: ["bad"] }), {
+        success: false,
+      });
+      assert.deepEqual(parseCmsStoreReply({ error: true }), {
+        success: false,
+      });
+      assert.deepEqual(parseCmsStoreReply(null), { success: false });
+
+      const newEntry = createSavedDraftEntry({
+        entryKey: "draft-1",
+        nft: builtDraft.nft,
+        storedId: storeReply.success ? storeReply.id : undefined,
+      });
+      assert.equal(newEntry.id, "draft-1");
+      assert.equal(newEntry.cmsId, 113);
+      assert.equal(newEntry.nft.name, "Star Tree");
+
+      // Older server replies without a valid positive integer ID leave cmsId undefined
+      for (const legacyBody of [
+        { success: true },
+        { success: true, id: 0 },
+        { success: true, id: -5 },
+        { success: true, id: "113" },
+      ]) {
+        const legacyReply = parseCmsStoreReply(legacyBody);
+        assert.equal(legacyReply.success, true);
+        if (legacyReply.success) {
+          assert.equal(legacyReply.id, undefined);
+          const legacyEntry = createSavedDraftEntry({
+            entryKey: "draft-legacy",
+            nft: builtDraft.nft,
+            storedId: legacyReply.id,
+          });
+          assert.equal(legacyEntry.cmsId, undefined);
+        }
+      }
+
+      // readNft rows with and without numeric id map cleanly via toSavedDraftEntries
+      let seq = 1;
+      const readEntries = toSavedDraftEntries(
+        [
+          { ...builtDraft.nft, id: 205 } as typeof builtDraft.nft,
+          builtDraft.nft,
+        ],
+        () => `draft-${seq++}`
+      );
+      assert.equal(readEntries[0]?.cmsId, 205);
+      assert.equal(readEntries[1]?.cmsId, undefined);
+    }
   });
 });
