@@ -132,7 +132,7 @@ export function LaunchForm({
       : null
   );
   const [nftData, setNftData] = useState<SavedDraftEntry[]>([]);
-  const [draftsLoaded, setDraftsLoaded] = useState(false);
+  const [draftsReadFromServer, setDraftsReadFromServer] = useState(false);
   const [loadingDrafts, setLoadingDrafts] = useState(false);
   const [deletingDraft, setDeletingDraft] = useState(false);
   const [draftsError, setDraftsError] = useState<string | undefined>(undefined);
@@ -279,7 +279,7 @@ export function LaunchForm({
     deletingDraftRef.current = false;
     loadingDraftsRef.current = false;
     setNftData([]);
-    setDraftsLoaded(false);
+    setDraftsReadFromServer(false);
     setLoadingDrafts(false);
     setDeletingDraft(false);
     const pending = pendingDraftNoticeRef.current;
@@ -412,7 +412,7 @@ export function LaunchForm({
         };
         cachedDraftSigRef.current = null;
         setNftData([]);
-        setDraftsLoaded(false);
+        setDraftsReadFromServer(false);
         setDraftsExpired(false);
         setSelectedDraftId("");
         setCollectionAddress("");
@@ -516,7 +516,7 @@ export function LaunchForm({
         };
         cachedDraftSigRef.current = null;
         setNftData([]);
-        setDraftsLoaded(false);
+        setDraftsReadFromServer(false);
         setDraftsExpired(false);
         setSelectedDraftId("");
         setCollectionAddress("");
@@ -679,7 +679,7 @@ export function LaunchForm({
 
       if (res.success) {
         setNftData(toDraftEntries(res.nfts));
-        setDraftsLoaded(true);
+        setDraftsReadFromServer(true);
         setDraftsExpired(false);
         setDraftsError(undefined);
         setSelectedDraftId("");
@@ -1155,7 +1155,7 @@ export function LaunchForm({
               ) {
                 if (refreshed.success) {
                   setNftData(toDraftEntries(refreshed.nfts));
-                  setDraftsLoaded(true);
+                  setDraftsReadFromServer(true);
                   setDraftsExpired(false);
                   setDraftsError(undefined);
                   setSelectedDraftId("");
@@ -1169,13 +1169,13 @@ export function LaunchForm({
                       storedId: storeResult.id,
                     }),
                   ]);
-                  setDraftsLoaded(true);
                   setSelectedDraftId("");
                 }
               }
             }
           } else {
-            // A6/E1: Do not open the wallet a second time; add the saved draft with its returned ID
+            // A6/E1/S1: Do not open the wallet a second time; add the saved draft with its returned ID
+            // without marking the server draft list as loaded.
             setNftData((prev) => [
               ...prev,
               createSavedDraftEntry({
@@ -1184,7 +1184,6 @@ export function LaunchForm({
                 storedId: storeResult.id,
               }),
             ]);
-            setDraftsLoaded(true);
             setDraftsError(undefined);
             setSelectedDraftId("");
           }
@@ -1363,7 +1362,7 @@ export function LaunchForm({
                       ? "Loading saved drafts..."
                       : draftsExpired
                         ? "Sign again to show saved drafts"
-                        : draftsLoaded
+                        : draftsReadFromServer
                           ? "Refresh saved drafts"
                           : "Show my saved drafts"}
                   </Button>
@@ -1378,7 +1377,7 @@ export function LaunchForm({
                   </p>
                 )}
 
-                {draftsLoaded && nftData.length === 0 && !draftsError && (
+                {draftsReadFromServer && nftData.length === 0 && !draftsError && (
                   <p className="text-xs text-jacarta-500 dark:text-jacarta-300">
                     You have no saved drafts in this collection.
                   </p>
