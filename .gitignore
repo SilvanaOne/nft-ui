@@ -42,6 +42,7 @@ next-env.d.ts
 /.vscode
 
 /plans
+/nft
 
 # Mesa upgrade, Phase 0: keep secrets and prover caches out of git
 .env*
