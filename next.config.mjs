@@ -1,3 +1,5 @@
+import { classicRedirects } from "./classic-redirects.mjs";
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   poweredByHeader: false,
@@ -13,6 +15,9 @@ const nextConfig = {
         pathname: "/ipfs/**",
       },
     ],
+  },
+  async redirects() {
+    return classicRedirects(process.env.NEXT_PUBLIC_CHAIN);
   },
   async headers() {
     return [

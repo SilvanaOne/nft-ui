@@ -27,6 +27,7 @@ import {
 import { proveTransaction } from "@/lib/api";
 import { LOST_OUTCOME_WARNING, isActiveNftActionTab } from "@/lib/api-errors";
 import { explorerAccountUrl } from "@/lib/chain";
+import { getNftActionLabels } from "@/lib/nft-action-labels";
 import type {
   TokenAction,
   TokenActionData,
@@ -189,12 +190,21 @@ export function NftActionComponent({
 
   const nftTabsBucket = transactionStates[collectionAddress]?.[tokenAddress];
   const tabState = nftTabsBucket?.[tab];
-  const otherActiveTab = nftTabsBucket
+  const activeTx = tabState?.tokenData?.txs?.[0];
+  const activeLabels = getNftActionLabels(tab, activeTx);
+  const otherActiveTabEntry = nftTabsBucket
     ? Object.entries(nftTabsBucket).find(
         ([otherTab, otherState]) =>
           otherTab !== tab &&
           isActiveNftActionTab(otherState, { includePreSignInFlight: true })
-      )?.[0]
+      )
+    : undefined;
+  const otherActiveTab = otherActiveTabEntry?.[0] as TokenAction | undefined;
+  const otherActiveLabel = otherActiveTab
+    ? getNftActionLabels(
+        otherActiveTab,
+        otherActiveTabEntry?.[1]?.tokenData?.txs?.[0]
+      ).shortName
     : undefined;
   const isProcessing = tabState?.isProcessing ?? false;
   const timelineItems = tabState?.timelineItems ?? [];
@@ -369,7 +379,7 @@ export function NftActionComponent({
       groupId: "mint",
       update: {
         lineId: "build",
-        content: `Resubmitting ${tab} transaction...`,
+        content: activeLabels.resubmittingLine,
         status: "waiting",
       },
     });
@@ -491,7 +501,7 @@ export function NftActionComponent({
           lineId: "build",
           content: (
             <>
-              Submitted {tab} transaction for{" "}
+              {activeLabels.submittedPrefix}{" "}
               <a
                 href={`${explorerAccountUrl()}${encodeURIComponent(tokenAddress)}`}
                 className="text-accent hover:underline dark:text-accent-light"
@@ -524,6 +534,7 @@ export function NftActionComponent({
         collectionAddress,
         nftAddress: tokenAddress,
         tab,
+        tx: activeTx,
         jobId: submittedJobId,
         groupId,
         senderAddress: recovery.senderAddress ?? undefined,
@@ -650,6 +661,7 @@ export function NftActionComponent({
         collectionAddress,
         nftAddress: tokenAddress,
         tab,
+        tx: activeTx,
         jobId: waiting.jobId,
         groupId: waiting.groupId,
         senderAddress: recovery.senderAddress ?? undefined,
@@ -743,7 +755,7 @@ export function NftActionComponent({
   const disabledHint = !nftInfo
     ? "Loading NFT details..."
     : otherActiveTab
-      ? `Another action (${otherActiveTab}) for this NFT is still in progress or needs a status check before starting a new transaction.`
+      ? `Another action (${otherActiveLabel ?? otherActiveTab}) for this NFT is still in progress or needs a status check before starting a new transaction.`
       : tab === "buy" && (!nftInfo.price || nftInfo.price <= 0)
         ? "This NFT is not currently listed for sale."
         : tab === "buy" && isOwnNft

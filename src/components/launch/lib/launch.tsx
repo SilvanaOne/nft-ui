@@ -12,6 +12,7 @@ import {
   clearPersistedLaunchProgress,
   writePersistedLaunchProgress,
 } from "@/context/launch";
+import { checkProveQuota } from "@/lib/api";
 import {
   LOST_OUTCOME_WARNING,
   extractBackendErrorMessage,
@@ -389,6 +390,31 @@ export async function launchNFT(params: {
       ],
       lines: [messages.txPrepared],
     });
+
+    const willUploadMedia =
+      (mintType === "collection" && Boolean(banner) && !bannerURL) ||
+      (Boolean(image) && !imageURL);
+    if (willUploadMedia) {
+      let quotaCheck: Awaited<ReturnType<typeof checkProveQuota>> | null = null;
+      try {
+        quotaCheck = await checkProveQuota();
+      } catch {
+        quotaCheck = null;
+      }
+      if (isCancelled?.()) return;
+      if (quotaCheck && !quotaCheck.success && quotaCheck.rateLimitedLocally) {
+        updateTimelineItem({
+          groupId: deployGroup,
+          update: {
+            lineId: "txPrepared",
+            content: quotaCheck.error,
+            status: "error",
+          },
+        });
+        setCanRetryFresh(true);
+        return;
+      }
+    }
 
     let finalBannerUrl: string | undefined;
     if (mintType === "collection") {

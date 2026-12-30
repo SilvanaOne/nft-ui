@@ -47,7 +47,12 @@ import {
   validateCmsReadSignatureEnvelope,
   validateCmsStoreSignatureEnvelope,
 } from "./cms";
-import { checkRateLimit } from "./server/rate-limit";
+import {
+  type RateLimitMessageScope,
+  type RateLimitReason,
+  formatRateLimitMessage,
+} from "./rate-limit-core";
+import { checkRateLimit, peekRateLimit } from "./server/rate-limit";
 import {
   DEFAULT_COLLECTION_PERMISSIONS,
   DEFAULT_NFT_PERMISSIONS,
@@ -302,12 +307,15 @@ export interface ApiActionError {
 
 function makeRateLimitError(
   callKind: ApiCallKind,
-  reason?: "limit" | "global_limit" | "unavailable"
+  reason?: RateLimitReason,
+  retryAfterSeconds?: number,
+  scope: RateLimitMessageScope = callKind === "prove" ? "prove" : "default"
 ): ApiActionError {
-  const message =
-    reason === "unavailable"
-      ? "Service rate-limit check is temporarily unavailable. Please try again shortly."
-      : "Too many requests. Please wait a moment before trying again.";
+  const message = formatRateLimitMessage({
+    scope,
+    reason,
+    retryAfterSeconds,
+  });
   const classified = classifyApiFailure({
     callKind,
     hasResponse: false,
@@ -320,6 +328,29 @@ function makeRateLimitError(
     recoveryAction: classified.action,
     rateLimitedLocally: true,
   };
+}
+
+export async function checkProveQuota(): Promise<
+  { success: true } | ApiActionError
+> {
+  const statusLimit = await checkRateLimit("api:status");
+  if (!statusLimit.allowed) {
+    return makeRateLimitError(
+      "status",
+      statusLimit.reason,
+      statusLimit.retryAfterSeconds
+    );
+  }
+  const proveLimit = await peekRateLimit("api:prove");
+  if (!proveLimit.allowed) {
+    return makeRateLimitError(
+      "build",
+      proveLimit.reason,
+      proveLimit.retryAfterSeconds,
+      "prove"
+    );
+  }
+  return { success: true };
 }
 
 function makeCallError(params: {
@@ -368,7 +399,9 @@ export async function getNFTInfo(params: {
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:read");
-  if (!limit.allowed) return makeRateLimitError("read", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("read", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (!isPlainObject(params) || !isValidMinaAddress(params.collectionAddress)) {
     return {
@@ -444,8 +477,19 @@ export async function buildCollectionLaunchTransaction(
     }
   | ApiActionError
 > {
+  const proveLimit = await peekRateLimit("api:prove");
+  if (!proveLimit.allowed) {
+    return makeRateLimitError(
+      "build",
+      proveLimit.reason,
+      proveLimit.retryAfterSeconds,
+      "prove"
+    );
+  }
   const limit = await checkRateLimit("api:build");
-  if (!limit.allowed) return makeRateLimitError("build", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("build", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (!isPlainObject(params) || !isValidMinaAddress(params.sender)) {
     return {
@@ -760,8 +804,19 @@ export async function buildMintTransaction(
     }
   | ApiActionError
 > {
+  const proveLimit = await peekRateLimit("api:prove");
+  if (!proveLimit.allowed) {
+    return makeRateLimitError(
+      "build",
+      proveLimit.reason,
+      proveLimit.retryAfterSeconds,
+      "prove"
+    );
+  }
   const limit = await checkRateLimit("api:build");
-  if (!limit.allowed) return makeRateLimitError("build", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("build", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (
     !isPlainObject(params) ||
@@ -1046,8 +1101,19 @@ export async function buildTransaction(
     }
   | ApiActionError
 > {
+  const proveLimit = await peekRateLimit("api:prove");
+  if (!proveLimit.allowed) {
+    return makeRateLimitError(
+      "build",
+      proveLimit.reason,
+      proveLimit.retryAfterSeconds,
+      "prove"
+    );
+  }
   const limit = await checkRateLimit("api:build");
-  if (!limit.allowed) return makeRateLimitError("build", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("build", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (
     !isPlainObject(params) ||
@@ -1276,7 +1342,14 @@ export async function proveTransaction(params: {
 
   // Consume shared daily prove quota only after input & config validation pass
   const limit = await checkRateLimit("api:prove");
-  if (!limit.allowed) return makeRateLimitError("prove", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError(
+      "prove",
+      limit.reason,
+      limit.retryAfterSeconds,
+      "prove"
+    );
+  }
 
   try {
     const { sendTransaction = SEND_TRANSACTION } = params;
@@ -1318,7 +1391,9 @@ export async function getResult(jobId: string): Promise<
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:status");
-  if (!limit.allowed) return makeRateLimitError("status", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("status", limit.reason, limit.retryAfterSeconds);
+  }
 
   const trimmedJobId = typeof jobId === "string" ? jobId.trim() : "";
   if (!trimmedJobId || trimmedJobId.length > 128) {
@@ -1369,7 +1444,9 @@ export async function getTransactionStatus(txHash: string): Promise<
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:status");
-  if (!limit.allowed) return makeRateLimitError("status", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("status", limit.reason, limit.retryAfterSeconds);
+  }
 
   const trimmedHash = typeof txHash === "string" ? txHash.trim() : "";
   if (!trimmedHash || trimmedHash.length > 128) {
@@ -1420,7 +1497,9 @@ export async function sendTransaction(transaction: string): Promise<
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:send");
-  if (!limit.allowed) return makeRateLimitError("send", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("send", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (
     typeof transaction !== "string" ||
@@ -1475,7 +1554,9 @@ export async function balance(address: string): Promise<
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:read");
-  if (!limit.allowed) return makeRateLimitError("read", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("read", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (!isValidMinaAddress(address)) {
     return {
@@ -1532,7 +1613,9 @@ export async function getTransactions(params: {
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:read");
-  if (!limit.allowed) return makeRateLimitError("read", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("read", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (!isPlainObject(params) || !isValidMinaAddress(params.collectionAddress)) {
     return {
@@ -1622,7 +1705,9 @@ export async function getUserTransactions(params: {
   const bounded = validUnique.slice(0, MAX_COLLECTIONS_PER_TX_QUERY);
 
   const limit = await checkRateLimit("api:read", Math.max(1, bounded.length));
-  if (!limit.allowed) return makeRateLimitError("read", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("read", limit.reason, limit.retryAfterSeconds);
+  }
 
   const cfg = ensureApiConfig();
   if (!cfg.ok) {
@@ -1695,7 +1780,9 @@ export async function getTokenHolders(params: {
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:read");
-  if (!limit.allowed) return makeRateLimitError("read", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("read", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (!isPlainObject(params) || !isValidMinaAddress(params.collectionAddress)) {
     return {
@@ -1745,7 +1832,9 @@ export async function storeNft(params: {
   signature: string;
 }): Promise<{ success: true; id?: number } | ApiActionError> {
   const limit = await checkRateLimit("api:send");
-  if (!limit.allowed) return makeRateLimitError("send", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("send", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (
     !isPlainObject(params) ||
@@ -1928,7 +2017,9 @@ export async function readNft(params: {
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:read");
-  if (!limit.allowed) return makeRateLimitError("read", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("read", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (!isPlainObject(params) || !isValidMinaAddress(params.collectionAddress)) {
     return {
@@ -2026,7 +2117,9 @@ export async function deleteNft(params: {
   | ApiActionError
 > {
   const limit = await checkRateLimit("api:send");
-  if (!limit.allowed) return makeRateLimitError("send", limit.reason);
+  if (!limit.allowed) {
+    return makeRateLimitError("send", limit.reason, limit.retryAfterSeconds);
+  }
 
   if (!isPlainObject(params) || !isValidMinaAddress(params.collectionAddress)) {
     return {

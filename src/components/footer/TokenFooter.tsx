@@ -113,6 +113,16 @@ export default function TokenFooter() {
               </a>
             </li>
             <li>
+              <a
+                href="https://classic.minanft.io"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="hover:text-accent dark:hover:text-accent-light"
+              >
+                Classic MinaNFT
+              </a>
+            </li>
+            <li>
               {isCreateRoute ? (
                 <a
                   href="/terms"

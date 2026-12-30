@@ -15,7 +15,8 @@ import {
 } from "@/lib/api-errors";
 import { getChainId } from "@/lib/chain";
 import { log } from "@/lib/log";
-import type { TokenActionTransactionParams } from "@/lib/token";
+import { getNftActionLabels } from "@/lib/nft-action-labels";
+import type { TokenAction, TokenActionTransactionParams } from "@/lib/token";
 import { getAuroProvider } from "@/lib/wallet";
 
 export interface SignedActionPayload {
@@ -42,13 +43,14 @@ export type BuildNftTransactionResult =
 
 export async function buildNftTransaction(params: {
   data: TokenActionTransactionParams;
+  tab?: TokenAction;
   sender: string;
   nftOwner?: string;
   updateTimelineItem: UpdateTimelineItemFunction;
   groupId: string;
   onSigned?: () => void;
 }): Promise<BuildNftTransactionResult> {
-  const { data, sender, nftOwner, updateTimelineItem, groupId, onSigned } =
+  const { data, tab, sender, nftOwner, updateTimelineItem, groupId, onSigned } =
     params;
   let signedPayload: SignedActionPayload | undefined;
 
@@ -110,18 +112,12 @@ export async function buildNftTransaction(params: {
     }
 
     const built = txReply.tx;
+    const actionLabels = getNftActionLabels(tab ?? "approve", txParams);
     updateTimelineItem({
       groupId,
       update: {
         lineId: "txPrepared",
-        content:
-          txParams.txType === "nft:transfer"
-            ? "NFT transfer transaction built"
-            : txParams.txType === "nft:approve"
-              ? "NFT approve transaction built"
-              : txParams.txType === "nft:sell"
-                ? "NFT sell transaction built"
-                : "NFT buy transaction built",
+        content: actionLabels.txBuiltLine,
         status: "success",
       },
     });

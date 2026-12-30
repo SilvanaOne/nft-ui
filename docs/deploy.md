@@ -1,10 +1,10 @@
 # Deployment
 
-A push to `devnet` deploys `devnet.minanft.io`, and a push to `mainnet` deploys `mainnet.minanft.io` (and `minanft.io` once the apex domain is moved from Netlify to Vercel).
+A push to `devnet` deploys `devnet.minanft.io`, and a push to `mainnet` deploys `minanft.io`. `www.minanft.io` and `mainnet.minanft.io` redirect to `minanft.io`, and the old app is at `classic.minanft.io`.
 
 | | Devnet | Mainnet |
 |---|---|---|
-| Site | [devnet.minanft.io](https://devnet.minanft.io) | [mainnet.minanft.io](https://mainnet.minanft.io) |
+| Site | [devnet.minanft.io](https://devnet.minanft.io) | [minanft.io](https://minanft.io) |
 | Branch | `devnet` | `mainnet` |
 | GitHub Environment | `devnet` | `production` |
 | Vercel project | `nft-ui-devnet` | `nft-ui-mainnet` |
@@ -25,7 +25,7 @@ Both workflows run [ci.yml](../.github/workflows/ci.yml) first (`typecheck`, Bio
    git checkout devnet
    ```
 
-4. Confirm the GitHub Actions **Deploy mainnet** workflow is green and the deployment on Vercel is **Ready** (Production) on `mainnet.minanft.io` (and `minanft.io` once moved to Vercel).
+4. Confirm the GitHub Actions **Deploy mainnet** workflow is green and the deployment on Vercel is **Ready** (Production) on `minanft.io`.
 
 **To undo a release**, open the mainnet project in Vercel and choose **Instant Rollback**. After a rollback, new deployments do not go live automatically until you promote one in Vercel. **Do not roll back the first release deployed by this workflow**, as earlier deployments predate this setup.
 

@@ -4,6 +4,19 @@ import { log as logtail } from "@logtail/next";
 import Redis from "ioredis";
 import { headers } from "next/headers";
 import { RateLimiterMemory, RateLimiterRedis } from "rate-limiter-flexible";
+import { getChain } from "@/lib/chain";
+import {
+  type RateLimitNetwork,
+  type RateLimitReason,
+  buildGlobalAlertKey,
+  buildGlobalKeySpec,
+  buildMemoryKeyPrefix,
+  buildRedisKeyPrefix,
+  buildWindowKeyBase,
+  consumeLimiter,
+  peekLimiter,
+  resolveRateLimitNetwork,
+} from "@/lib/rate-limit-core";
 import { extractIpLimitKeys } from "@/lib/validation";
 import { isBetterStackConfigured } from "./http-body";
 
@@ -21,7 +34,7 @@ export interface RateLimitResult {
   allowed: boolean;
   rateLimitedLocally: boolean;
   retryAfterSeconds?: number;
-  reason?: "limit" | "global_limit" | "unavailable";
+  reason?: RateLimitReason;
 }
 
 interface WindowSpec {
@@ -159,15 +172,15 @@ async function ensureRedisReady(client: Redis): Promise<boolean> {
 }
 
 function getMemoryFallback(
-  prefix: string,
+  prefixBase: string,
   points: number,
   duration: number
 ): RateLimiterMemory {
-  const cacheKey = `${prefix}:${points}:${duration}`;
+  const cacheKey = `${prefixBase}:${points}:${duration}`;
   const existing = memoryFallbacks.get(cacheKey);
   if (existing) return existing;
   const created = new RateLimiterMemory({
-    keyPrefix: `mem:${prefix}`,
+    keyPrefix: buildMemoryKeyPrefix(prefixBase),
     points,
     duration,
   });
@@ -177,50 +190,41 @@ function getMemoryFallback(
 
 function getRedisLimiter(params: {
   client: Redis;
-  prefix: string;
+  prefixBase: string;
   points: number;
   duration: number;
   failClosed: boolean;
 }): RateLimiterRedis {
-  const { client, prefix, points, duration, failClosed } = params;
-  const cacheKey = `${prefix}:${points}:${duration}:${failClosed ? "fc" : "mem"}`;
+  const { client, prefixBase, points, duration, failClosed } = params;
+  const cacheKey = `${prefixBase}:${points}:${duration}:${failClosed ? "fc" : "mem"}`;
   const existing = redisLimiters.get(cacheKey);
   if (existing) return existing;
   const created = new RateLimiterRedis({
     storeClient: client,
-    keyPrefix: `rl:${prefix}`,
+    keyPrefix: buildRedisKeyPrefix(prefixBase),
     points,
     duration,
     ...(failClosed
       ? {}
-      : { insuranceLimiter: getMemoryFallback(prefix, points, duration) }),
+      : { insuranceLimiter: getMemoryFallback(prefixBase, points, duration) }),
   });
   redisLimiters.set(cacheKey, created);
   return created;
 }
 
-function isRateLimitRejection(
-  err: unknown
-): err is { msBeforeNext: number; remainingPoints: number } {
-  return (
-    Boolean(err) &&
-    typeof err === "object" &&
-    "msBeforeNext" in (err as Record<string, unknown>) &&
-    typeof (err as { msBeforeNext?: unknown }).msBeforeNext === "number"
-  );
-}
-
 async function alertGlobalLimitOnce(
   client: Redis,
+  network: RateLimitNetwork,
   globalKey: string
 ): Promise<void> {
   if (!isBetterStackConfigured()) return;
   try {
     const utcDay = new Date().toISOString().slice(0, 10);
-    const alertKey = `rate-alert:${globalKey}:${utcDay}`;
+    const alertKey = buildGlobalAlertKey(network, globalKey, utcDay);
     const setResult = await client.set(alertKey, "1", "EX", 86_400, "NX");
     if (setResult === "OK") {
       serverLog.error("Global site-wide rate limit reached", {
+        network,
         globalKey,
         utcDay,
       });
@@ -228,30 +232,6 @@ async function alertGlobalLimitOnce(
     }
   } catch {
     // Do not mask the rate-limit decision
-  }
-}
-
-async function consumeLimiter(
-  limiter: RateLimiterRedis | RateLimiterMemory,
-  key: string,
-  points: number
-): Promise<
-  | { ok: true }
-  | { ok: false; kind: "limit"; retryAfterSeconds: number }
-  | { ok: false; kind: "error" }
-> {
-  try {
-    await limiter.consume(key, points);
-    return { ok: true };
-  } catch (err: unknown) {
-    if (isRateLimitRejection(err)) {
-      return {
-        ok: false,
-        kind: "limit",
-        retryAfterSeconds: Math.max(1, Math.ceil(err.msBeforeNext / 1000)),
-      };
-    }
-    return { ok: false, kind: "error" };
   }
 }
 
@@ -275,13 +255,14 @@ export async function checkRateLimit(
 ): Promise<RateLimitResult> {
   const pointsToConsume = Math.max(1, Math.min(50, Math.floor(cost)));
   const config = BUCKET_CONFIGS[bucket];
+  const network = resolveRateLimitNetwork(getChain());
   const { primaryKey, ipv6SiteKey } = await getTrustedClientIpKeys();
   const client = getRedisClient();
 
   const runMemoryFallbackOnly = async (): Promise<RateLimitResult> => {
     for (const win of config.windows) {
       const memPrimary = getMemoryFallback(
-        `${bucket}:${win.suffix}`,
+        buildWindowKeyBase(network, bucket, win.suffix),
         win.points,
         win.duration
       );
@@ -301,7 +282,7 @@ export async function checkRateLimit(
       }
       if (ipv6SiteKey) {
         const memSite = getMemoryFallback(
-          `${bucket}:v6_48:${win.suffix}`,
+          buildWindowKeyBase(network, bucket, win.suffix, true),
           win.points * 3,
           win.duration
         );
@@ -350,7 +331,7 @@ export async function checkRateLimit(
   for (const win of config.windows) {
     const primaryLimiter = getRedisLimiter({
       client,
-      prefix: `${bucket}:${win.suffix}`,
+      prefixBase: buildWindowKeyBase(network, bucket, win.suffix),
       points: win.points,
       duration: win.duration,
       failClosed: config.failClosed,
@@ -379,7 +360,7 @@ export async function checkRateLimit(
     if (ipv6SiteKey) {
       const siteLimiter = getRedisLimiter({
         client,
-        prefix: `${bucket}:v6_48:${win.suffix}`,
+        prefixBase: buildWindowKeyBase(network, bucket, win.suffix, true),
         points: win.points * 3,
         duration: win.duration,
         failClosed: config.failClosed,
@@ -408,21 +389,22 @@ export async function checkRateLimit(
   }
 
   if (config.global) {
+    const globalSpec = buildGlobalKeySpec(network, bucket, config.global.key);
     const globalLimiter = getRedisLimiter({
       client,
-      prefix: `${bucket}:global`,
+      prefixBase: globalSpec.prefixBase,
       points: config.global.points,
       duration: config.global.duration,
       failClosed: true,
     });
     const resGlobal = await consumeLimiter(
       globalLimiter,
-      config.global.key,
+      globalSpec.key,
       pointsToConsume
     );
     if (!resGlobal.ok) {
       if (resGlobal.kind === "limit") {
-        await alertGlobalLimitOnce(client, config.global.key);
+        await alertGlobalLimitOnce(client, network, config.global.key);
         return {
           allowed: false,
           rateLimitedLocally: true,
@@ -436,6 +418,175 @@ export async function checkRateLimit(
         reason: "unavailable",
       };
     }
+  }
+
+  return { allowed: true, rateLimitedLocally: false };
+}
+
+export async function peekRateLimit(
+  bucket: RateLimitBucket,
+  cost = 1
+): Promise<RateLimitResult> {
+  const requiredPoints = Math.max(1, Math.min(50, Math.floor(cost)));
+  const config = BUCKET_CONFIGS[bucket];
+  const network = resolveRateLimitNetwork(getChain());
+  const { primaryKey, ipv6SiteKey } = await getTrustedClientIpKeys();
+  const client = getRedisClient();
+
+  let longestRetryAfter = 0;
+  let blockedReason: RateLimitReason | undefined;
+
+  const recordLimit = (retryAfterSeconds: number, reason: RateLimitReason) => {
+    if (retryAfterSeconds >= longestRetryAfter) {
+      longestRetryAfter = retryAfterSeconds;
+      blockedReason = reason;
+    }
+  };
+
+  const runMemoryPeekOnly = async (): Promise<RateLimitResult> => {
+    for (const win of config.windows) {
+      const memPrimary = getMemoryFallback(
+        buildWindowKeyBase(network, bucket, win.suffix),
+        win.points,
+        win.duration
+      );
+      const resPrimary = await peekLimiter(
+        memPrimary,
+        primaryKey,
+        requiredPoints
+      );
+      if (!resPrimary.ok && resPrimary.kind === "limit") {
+        recordLimit(resPrimary.retryAfterSeconds, "limit");
+      }
+      if (ipv6SiteKey) {
+        const memSite = getMemoryFallback(
+          buildWindowKeyBase(network, bucket, win.suffix, true),
+          win.points * 3,
+          win.duration
+        );
+        const resSite = await peekLimiter(memSite, ipv6SiteKey, requiredPoints);
+        if (!resSite.ok && resSite.kind === "limit") {
+          recordLimit(resSite.retryAfterSeconds, "limit");
+        }
+      }
+    }
+    if (blockedReason) {
+      return {
+        allowed: false,
+        rateLimitedLocally: true,
+        retryAfterSeconds: longestRetryAfter,
+        reason: blockedReason,
+      };
+    }
+    return { allowed: true, rateLimitedLocally: false };
+  };
+
+  if (!client) {
+    if (config.failClosed) {
+      return {
+        allowed: false,
+        rateLimitedLocally: true,
+        reason: "unavailable",
+      };
+    }
+    return runMemoryPeekOnly();
+  }
+
+  const ready = await ensureRedisReady(client);
+  if (!ready) {
+    if (config.failClosed) {
+      return {
+        allowed: false,
+        rateLimitedLocally: true,
+        reason: "unavailable",
+      };
+    }
+    return runMemoryPeekOnly();
+  }
+
+  for (const win of config.windows) {
+    const primaryLimiter = getRedisLimiter({
+      client,
+      prefixBase: buildWindowKeyBase(network, bucket, win.suffix),
+      points: win.points,
+      duration: win.duration,
+      failClosed: config.failClosed,
+    });
+    const resPrimary = await peekLimiter(
+      primaryLimiter,
+      primaryKey,
+      requiredPoints
+    );
+    if (!resPrimary.ok) {
+      if (resPrimary.kind === "error") {
+        return {
+          allowed: false,
+          rateLimitedLocally: true,
+          reason: "unavailable",
+        };
+      }
+      recordLimit(resPrimary.retryAfterSeconds, "limit");
+    }
+
+    if (ipv6SiteKey) {
+      const siteLimiter = getRedisLimiter({
+        client,
+        prefixBase: buildWindowKeyBase(network, bucket, win.suffix, true),
+        points: win.points * 3,
+        duration: win.duration,
+        failClosed: config.failClosed,
+      });
+      const resSite = await peekLimiter(
+        siteLimiter,
+        ipv6SiteKey,
+        requiredPoints
+      );
+      if (!resSite.ok) {
+        if (resSite.kind === "error") {
+          return {
+            allowed: false,
+            rateLimitedLocally: true,
+            reason: "unavailable",
+          };
+        }
+        recordLimit(resSite.retryAfterSeconds, "limit");
+      }
+    }
+  }
+
+  if (config.global) {
+    const globalSpec = buildGlobalKeySpec(network, bucket, config.global.key);
+    const globalLimiter = getRedisLimiter({
+      client,
+      prefixBase: globalSpec.prefixBase,
+      points: config.global.points,
+      duration: config.global.duration,
+      failClosed: true,
+    });
+    const resGlobal = await peekLimiter(
+      globalLimiter,
+      globalSpec.key,
+      requiredPoints
+    );
+    if (!resGlobal.ok) {
+      if (resGlobal.kind === "error") {
+        return {
+          allowed: false,
+          rateLimitedLocally: true,
+          reason: "unavailable",
+        };
+      }
+      recordLimit(resGlobal.retryAfterSeconds, "global_limit");
+    }
+  }
+
+  if (blockedReason) {
+    return {
+      allowed: false,
+      rateLimitedLocally: true,
+      retryAfterSeconds: longestRetryAfter,
+      reason: blockedReason,
+    };
   }
 
   return { allowed: true, rateLimitedLocally: false };
