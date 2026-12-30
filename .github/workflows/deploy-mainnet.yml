@@ -1,4 +1,4 @@
-# Deploys branch `mainnet` to mainnet.minanft.io via Vercel OIDC (no Vercel GitHub App).
+# Deploys branch `mainnet` to minanft.io via Vercel OIDC (no Vercel GitHub App).
 # Setup and troubleshooting: docs/deploy.md
 name: Deploy mainnet
 
@@ -42,5 +42,5 @@ jobs:
         with:
           team: team_8n9XwDoy38DVVqCzatAJjK2A # not a secret
 
-      - name: Deploy to mainnet.minanft.io
+      - name: Deploy to minanft.io
         run: ci/vercel/node_modules/.bin/vercel deploy --prod --project nft-ui-mainnet --build-env NEXT_PUBLIC_GIT_COMMIT="${GITHUB_SHA::7}" --env NEXT_PUBLIC_GIT_COMMIT="${GITHUB_SHA::7}"

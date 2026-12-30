@@ -50,4 +50,4 @@ NEXT_TELEMETRY_DISABLED=1 NEXT_PUBLIC_CHAIN=mina:mainnet \
 
 ## Deployment
 
-See [docs/deploy.md](./docs/deploy.md) for the GitHub Actions + Vercel OIDC deployment setup (`devnet` branch -> `devnet.minanft.io`, `mainnet` branch -> `mainnet.minanft.io`, and `minanft.io` once moved to Vercel).
+See [docs/deploy.md](./docs/deploy.md) for the GitHub Actions + Vercel OIDC deployment setup (`devnet` branch -> `devnet.minanft.io`, `mainnet` branch -> `minanft.io`).
