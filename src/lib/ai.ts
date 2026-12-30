@@ -5,6 +5,7 @@ import { log as logtail } from "@logtail/next";
 import { after } from "next/server";
 import OpenAI from "openai";
 import { getChain } from "./chain";
+import { formatRateLimitMessage } from "./rate-limit-core";
 import { isBetterStackConfigured } from "./server/http-body";
 import { checkRateLimit } from "./server/rate-limit";
 import { isValidMinaAddress, sanitizeTextInput } from "./validation";
@@ -52,10 +53,11 @@ export async function generateImage(params: {
   const limit = await checkRateLimit("ai:generate");
   if (!limit.allowed) {
     return {
-      error:
-        limit.reason === "unavailable"
-          ? "AI image generation is temporarily unavailable. Please try again later."
-          : "AI image generation limit reached. Please wait before trying again.",
+      error: formatRateLimitMessage({
+        scope: "ai",
+        reason: limit.reason,
+        retryAfterSeconds: limit.retryAfterSeconds,
+      }),
       rateLimitedLocally: true,
     };
   }

@@ -19,7 +19,12 @@ import {
 } from "@/lib/api-errors";
 import { explorerAccountUrl, getChainId } from "@/lib/chain";
 import { log } from "@/lib/log";
-import type { TokenAction, TokenActionData } from "@/lib/token";
+import { getNftActionLabels } from "@/lib/nft-action-labels";
+import type {
+  TokenAction,
+  TokenActionData,
+  TokenActionTransactionParams,
+} from "@/lib/token";
 import { truncateUtf8Bytes } from "@/lib/validation";
 import { connectWallet, getAuroProvider, getWalletInfo } from "@/lib/wallet";
 import { type SignedActionPayload, buildNftTransaction } from "./build";
@@ -47,6 +52,7 @@ export async function waitActionJob(params: {
   collectionAddress: string;
   nftAddress: string;
   tab: TokenAction;
+  tx?: TokenActionTransactionParams;
   jobId: string;
   groupId: string;
   senderAddress?: string;
@@ -59,6 +65,7 @@ export async function waitActionJob(params: {
     collectionAddress,
     nftAddress,
     tab,
+    tx,
     jobId,
     groupId,
     senderAddress,
@@ -103,13 +110,18 @@ export async function waitActionJob(params: {
   }
 
   if (outcome.status === "applied") {
+    const resolvedTx =
+      tx ??
+      store.getState().transactionStates[collectionAddress]?.[nftAddress]?.[tab]
+        ?.tokenData?.txs?.[0];
+    const labels = getNftActionLabels(tab, resolvedTx);
     updateTimelineItem({
       groupId: "mint",
       update: {
         lineId: "minted",
         content: (
           <>
-            Successfully completed {tab} transaction for{" "}
+            {labels.completedPrefix}{" "}
             <a
               href={`${explorerAccountUrl()}${encodeURIComponent(nftAddress)}`}
               className="text-accent hover:underline dark:text-accent-light"
@@ -212,13 +224,16 @@ export async function tokenAction(params: {
     });
   };
 
+  const primaryTx = txs[0];
+  const labels = getNftActionLabels(tab, primaryTx);
+
   try {
     addLog({
       groupId: "mint",
       status: "waiting",
-      title: `Processing ${tab} transaction`,
-      successTitle: `Completed ${tab} transaction`,
-      errorTitle: `Could not complete ${tab} transaction`,
+      title: labels.summaryWaitingTitle,
+      successTitle: labels.summarySuccessTitle,
+      errorTitle: labels.summaryErrorTitle,
       lines: [
         {
           lineId: "build",
@@ -311,10 +326,9 @@ export async function tokenAction(params: {
 
     const groupId = `tx-NFT-${tab}-0`;
     submittedGroupId = groupId;
-    const actionLabel = item.txType.split(":")[1] || tab;
     const itemWithMemo = {
       ...item,
-      memo: truncateUtf8Bytes(`${actionLabel} NFT ${tokenData.nftName}`, 32),
+      memo: truncateUtf8Bytes(`${labels.memoVerb} NFT ${tokenData.nftName}`, 32),
     };
 
     const addressLine: TimeLineItem = {
@@ -338,15 +352,16 @@ export async function tokenAction(params: {
     addLog({
       groupId,
       status: "waiting",
-      title: `${actionLabel.charAt(0).toUpperCase()}${actionLabel.slice(1)} NFT`,
-      successTitle: `NFT ${actionLabel} completed`,
-      errorTitle: `Failed to ${actionLabel} NFT`,
+      title: labels.stepWaitingTitle,
+      successTitle: labels.stepSuccessTitle,
+      errorTitle: labels.stepErrorTitle,
       lines: [messages.txPrepared, addressLine],
       requiredForSuccess: ["minted"],
     });
 
     const buildResult = await buildNftTransaction({
       sender: senderAddress,
+      tab,
       nftOwner: nftInfo.owner,
       updateTimelineItem,
       groupId,
@@ -442,7 +457,7 @@ export async function tokenAction(params: {
         lineId: "build",
         content: (
           <>
-            Submitted {tab} transaction for{" "}
+            {labels.submittedPrefix}{" "}
             <a
               href={`${explorerAccountUrl()}${encodeURIComponent(nftAddress)}`}
               className="text-accent hover:underline dark:text-accent-light"
@@ -463,6 +478,7 @@ export async function tokenAction(params: {
       collectionAddress,
       nftAddress,
       tab,
+      tx: itemWithMemo,
       jobId: buildResult.jobId,
       groupId,
       senderAddress,

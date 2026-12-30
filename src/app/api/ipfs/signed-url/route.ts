@@ -1,4 +1,5 @@
 import { PinataSDK } from "pinata";
+import { formatRateLimitMessage } from "@/lib/rate-limit-core";
 import { readBoundedRequestText } from "@/lib/server/http-body";
 import { checkRateLimit } from "@/lib/server/rate-limit";
 import {
@@ -101,10 +102,11 @@ export async function POST(request: Request): Promise<Response> {
     const status = limit.reason === "unavailable" ? 503 : 429;
     return Response.json(
       {
-        error:
-          limit.reason === "unavailable"
-            ? "Image upload service is temporarily unavailable. Please try again later."
-            : "Too many image uploads. Please wait before trying again.",
+        error: formatRateLimitMessage({
+          scope: "ipfs",
+          reason: limit.reason,
+          retryAfterSeconds: limit.retryAfterSeconds,
+        }),
         rateLimitedLocally: true,
       },
       {
