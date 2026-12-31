@@ -2,8 +2,9 @@
 
 import type React from "react";
 import { createContext, useEffect, useState } from "react";
+import { onAuroProvider } from "@/lib/auro-provider";
 import { getChainId } from "@/lib/chain";
-import { getWalletInfo } from "@/lib/wallet";
+import { type AuroProvider, getWalletInfo } from "@/lib/wallet";
 
 interface AddressProviderProps {
   children: React.ReactNode;
@@ -18,15 +19,6 @@ export const AddressContext = createContext<AddressContextType>({
   address: undefined,
   setAddress: () => {},
 });
-
-interface MinaEventEmitter {
-  on?: (event: string, listener: (...args: unknown[]) => void) => void;
-  off?: (event: string, listener: (...args: unknown[]) => void) => void;
-  removeListener?: (
-    event: string,
-    listener: (...args: unknown[]) => void
-  ) => void;
-}
 
 export const AddressProvider: React.FC<AddressProviderProps> = ({
   children,
@@ -72,12 +64,16 @@ export const AddressProvider: React.FC<AddressProviderProps> = ({
       }
     };
 
-    const mina = (window as Window & { mina?: MinaEventEmitter }).mina;
-    mina?.on?.("accountsChanged", handleAccountsChanged);
-    mina?.on?.("chainChanged", handleChainChanged);
+    let mina: AuroProvider | undefined;
+    const stopWaiting = onAuroProvider((provider) => {
+      mina = provider;
+      mina.on?.("accountsChanged", handleAccountsChanged);
+      mina.on?.("chainChanged", handleChainChanged);
+    });
 
     return () => {
       active = false;
+      stopWaiting();
       mina?.off?.("accountsChanged", handleAccountsChanged);
       mina?.off?.("chainChanged", handleChainChanged);
       mina?.removeListener?.("accountsChanged", handleAccountsChanged);

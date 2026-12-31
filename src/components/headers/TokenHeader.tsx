@@ -9,10 +9,11 @@ import { useCallback, useContext, useEffect, useState } from "react";
 import { toast } from "react-toastify";
 import { AddressContext } from "@/context/address";
 import { SearchContext } from "@/context/search";
+import { onAuroProvider } from "@/lib/auro-provider";
 import { getChain, getChainId, getSiteName } from "@/lib/chain";
 import { shortenString } from "@/lib/short";
 import { isValidMinaAddress } from "@/lib/validation";
-import { connectWallet, getAuroProvider, getWalletInfo } from "@/lib/wallet";
+import { type AuroProvider, connectWallet, getWalletInfo } from "@/lib/wallet";
 import Nav from "./component/Nav";
 import { ThemeToggle } from "./component/ThemeToggle";
 
@@ -107,13 +108,17 @@ export default function TokenHeader({ showSearch = true }: TokenHeaderProps) {
       }
       syncWallet();
     };
-    syncWallet();
-    const mina = getAuroProvider();
-    mina?.on?.("accountsChanged", handleAccountsChanged);
-    mina?.on?.("chainChanged", syncWallet);
+    let mina: AuroProvider | undefined;
+    const stopWaiting = onAuroProvider((provider) => {
+      mina = provider;
+      syncWallet();
+      mina.on?.("accountsChanged", handleAccountsChanged);
+      mina.on?.("chainChanged", syncWallet);
+    });
     return () => {
       cancelled = true;
       syncSeq += 1;
+      stopWaiting();
       mina?.removeListener?.("accountsChanged", handleAccountsChanged);
       mina?.removeListener?.("chainChanged", syncWallet);
     };

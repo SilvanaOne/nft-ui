@@ -9,7 +9,7 @@ export async function POST(request: Request): Promise<Response> {
   return handleClassicCreatorRouteRequest({
     request,
     maxRequestBytes: MAX_REQUEST_BYTES,
-    checkLimit: () => checkRateLimit("api:read"),
+    checkLimit: () => checkRateLimit("classic:lookup"),
     readBody: readBoundedRequestText,
     lookupCollections: (address) =>
       getClassicCreatorCollectionsForAddress(address),

@@ -19,6 +19,7 @@ export interface AuroProvider {
   isAuro?: boolean;
   chainInfo?: AuroNetworkInfo;
   on?: (event: string, listener: (...args: unknown[]) => void) => void;
+  off?: (event: string, listener: (...args: unknown[]) => void) => void;
   removeListener?: (
     event: string,
     listener: (...args: unknown[]) => void
@@ -282,9 +283,16 @@ export async function signClassicMigrationRequest(params: {
         error: rawMsg.trim(),
       };
     }
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? Number((error as { code?: unknown }).code)
+        : undefined;
     return {
       success: false,
-      error: formatAuroError(error),
+      error:
+        code === 1002 || /user\s+reject|cancel/i.test(rawMsg)
+          ? "You cancelled signing the migration request in Auro Wallet."
+          : formatAuroError(error),
     };
   }
 }
