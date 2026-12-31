@@ -8,6 +8,7 @@ import { useEffect } from "react";
 import { ToastContainer } from "react-toastify";
 import GoogleAnalytics from "@/components/GoogleAnalytics";
 import TokenHeader from "@/components/headers/TokenHeader";
+import ClassicMigrationBanner from "@/components/migration/ClassicMigrationBanner";
 import { AddressProvider } from "@/context/address";
 import { TokenDetailsProvider } from "@/context/details";
 import { SearchProvider } from "@/context/search";
@@ -116,6 +117,7 @@ function AppShell({ children, gaMeasurementId }: AppShellProps) {
       ) : (
         children
       )}
+      {!isSensitiveKeyRoute && <ClassicMigrationBanner />}
       <ToastContainer
         position="top-center"
         autoClose={5000}
