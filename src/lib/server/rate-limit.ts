@@ -28,7 +28,8 @@ export type RateLimitBucket =
   | "api:send"
   | "log:write"
   | "api:status"
-  | "api:read";
+  | "api:read"
+  | "classic:lookup";
 
 export interface RateLimitResult {
   allowed: boolean;
@@ -103,6 +104,10 @@ const BUCKET_CONFIGS: Record<RateLimitBucket, BucketConfig> = {
   },
   "api:read": {
     windows: [{ suffix: "min", points: 120, duration: 60 }],
+    failClosed: false,
+  },
+  "classic:lookup": {
+    windows: [{ suffix: "min", points: 30, duration: 60 }],
     failClosed: false,
   },
 };

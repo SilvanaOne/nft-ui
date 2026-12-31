@@ -1,7 +1,13 @@
 "use client";
 
 import { formatAuroError } from "./api-errors";
-import { getChainId } from "./chain";
+import { getChain, getChainId } from "./chain";
+import {
+  buildClassicMigrationMessage,
+  CLASSIC_MIGRATION_SIGNATURE_TTL_MS,
+  type ClassicMigrationContactsNormalized,
+  serializeClassicMigrationSignature,
+} from "./classic-migration";
 import { log } from "./log";
 import { getSystemInfo } from "./system-info";
 
@@ -13,6 +19,7 @@ export interface AuroProvider {
   isAuro?: boolean;
   chainInfo?: AuroNetworkInfo;
   on?: (event: string, listener: (...args: unknown[]) => void) => void;
+  off?: (event: string, listener: (...args: unknown[]) => void) => void;
   removeListener?: (
     event: string,
     listener: (...args: unknown[]) => void
@@ -193,4 +200,99 @@ export async function getWalletInfo(): Promise<{
     network,
     isAuro: mina.isAuro === true,
   };
+}
+
+export async function signClassicMigrationRequest(params: {
+  creatorAddress: string;
+  contacts: ClassicMigrationContactsNormalized;
+}): Promise<
+  | { success: true; signature: string }
+  | { success: false; error: string }
+> {
+  const mina = getAuroProvider();
+  if (!mina?.signMessage) {
+    return {
+      success: false,
+      error: "Auro Wallet is not available to sign messages in this browser.",
+    };
+  }
+
+  const expectedChainId = getChainId();
+  const walletInfo = await getWalletInfo();
+  if (!walletInfo.address || walletInfo.address !== params.creatorAddress) {
+    return {
+      success: false,
+      error: "Connected wallet changed. Please reconnect the creator wallet.",
+    };
+  }
+  if (walletInfo.network && walletInfo.network !== expectedChainId) {
+    return {
+      success: false,
+      error: `Please switch Auro Wallet to ${expectedChainId} and try again.`,
+    };
+  }
+
+  const expiry = Date.now() + CLASSIC_MIGRATION_SIGNATURE_TTL_MS;
+  const message = buildClassicMigrationMessage({
+    chain: getChain(),
+    creatorAddress: params.creatorAddress,
+    contacts: params.contacts,
+    expiry,
+  });
+
+  try {
+    const signed = await mina.signMessage({ message });
+    const field = signed?.signature?.field;
+    const scalar = signed?.signature?.scalar;
+    const signerPublicKey = signed?.publicKey ?? params.creatorAddress;
+    if (signerPublicKey !== params.creatorAddress) {
+      return {
+        success: false,
+        error: "Wallet signature came from a different account.",
+      };
+    }
+    if (typeof field !== "string" || typeof scalar !== "string") {
+      return {
+        success: false,
+        error: "Auro Wallet did not return a valid signature.",
+      };
+    }
+    return {
+      success: true,
+      signature: serializeClassicMigrationSignature({
+        message,
+        expiry,
+        publicKey: signerPublicKey,
+        field,
+        scalar,
+      }),
+    };
+  } catch (error: unknown) {
+    const rawMsg =
+      error instanceof Error
+        ? error.message
+        : typeof error === "object" &&
+            error !== null &&
+            "message" in error &&
+            typeof (error as { message?: unknown }).message === "string"
+          ? (error as { message: string }).message
+          : "";
+    if (/ledger/i.test(rawMsg)) {
+      return {
+        success: false,
+        error: rawMsg.trim(),
+      };
+    }
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? Number((error as { code?: unknown }).code)
+        : undefined;
+    return {
+      success: false,
+      error:
+        code === 1002 || /user\s+reject|cancel/i.test(rawMsg)
+          ? "You cancelled signing the migration request in Auro Wallet."
+          : formatAuroError(error),
+    };
+  }
 }

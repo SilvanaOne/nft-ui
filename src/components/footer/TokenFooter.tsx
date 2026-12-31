@@ -123,6 +123,14 @@ export default function TokenFooter() {
               </a>
             </li>
             <li>
+              <a
+                href="mailto:support@minanft.io?subject=Classic%20MinaNFT%20collection%20migration"
+                className="hover:text-accent dark:hover:text-accent-light"
+              >
+                Created a classic collection? Contact us
+              </a>
+            </li>
+            <li>
               {isCreateRoute ? (
                 <a
                   href="/terms"
