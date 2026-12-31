@@ -1,7 +1,7 @@
 "use client";
 
 import type { CollectionInfo, NftInfo } from "@silvana-one/api";
-import { AlertTriangle, Info, Share2 } from "lucide-react";
+import { Share2 } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -33,42 +33,6 @@ function formatPrice(num: number | undefined): string {
     minimumFractionDigits: 0,
     maximumFractionDigits: 9,
   });
-}
-
-function buildMutabilityNotes(
-  nft: NftInfo | undefined,
-  collection: CollectionInfo | undefined
-): { ownerChanges: string[]; creatorWarnings: string[] } {
-  if (!nft) return { ownerChanges: [], creatorWarnings: [] };
-
-  const ownerChanges: string[] = [];
-  if (nft.canChangeMetadata) ownerChanges.push("metadata");
-  if (nft.canChangeName) ownerChanges.push("name");
-  if (nft.canChangeStorage) ownerChanges.push("storage pointer");
-  if (nft.canChangeMetadataVerificationKeyHash) {
-    ownerChanges.push("metadata verification key");
-  }
-  if (nft.canPause) ownerChanges.push("paused status");
-
-  const creatorWarnings: string[] = [];
-  if (collection?.requireTransferApproval) {
-    creatorWarnings.push(
-      "The collection creator requires admin approval for transfers in this collection."
-    );
-  }
-  if (collection?.collectionIsPaused || nft.isPaused) {
-    creatorWarnings.push("This NFT or collection is currently paused.");
-  }
-  if (!nft.requireOwnerAuthorizationToUpgrade) {
-    creatorWarnings.push(
-      "Contract code upgrades do not require the NFT owner's signature."
-    );
-  }
-  creatorWarnings.push(
-    "On Mina NFT collections, the collection creator can pause or permanently stop transfers of NFTs in the collection unless the collection contract is locked."
-  );
-
-  return { ownerChanges, creatorWarnings };
 }
 
 interface ItemDetailsProps {
@@ -427,11 +391,6 @@ export default function NftDetails({
 
   const isOwnNft = Boolean(address && item?.owner && address === item.owner);
 
-  const { ownerChanges, creatorWarnings } = buildMutabilityNotes(
-    item,
-    collectionInfo
-  );
-
   if (!itemLoading && !item) {
     return (
       <section className="container py-24 text-center" aria-live="polite">
@@ -648,35 +607,6 @@ export default function NftDetails({
                     Buy
                   </Button>
                 )}
-              </div>
-            )}
-
-            {/* Step 8e: Plain-language NFT mutability & creator powers */}
-            {item && (
-              <div className="rounded-xl border border-jacarta-100 bg-white p-5 dark:border-jacarta-600 dark:bg-jacarta-800">
-                <h2 className="mb-2 flex items-center gap-2 font-display text-base font-semibold text-jacarta-700 dark:text-white">
-                  <Info
-                    className="h-4 w-4 text-accent dark:text-accent-light"
-                    aria-hidden="true"
-                  />
-                  What can still be changed
-                </h2>
-                <p className="text-sm text-jacarta-600 dark:text-jacarta-200">
-                  {ownerChanges.length > 0
-                    ? `The NFT owner is allowed to change: ${ownerChanges.join(", ")}.`
-                    : "The NFT owner cannot change the NFT's name, metadata, or storage pointer."}
-                </p>
-                <ul className="mt-3 space-y-1.5 text-xs text-jacarta-600 dark:text-jacarta-300">
-                  {creatorWarnings.map((warning) => (
-                    <li key={warning} className="flex items-start gap-2">
-                      <AlertTriangle
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600 dark:text-amber-300"
-                        aria-hidden="true"
-                      />
-                      <span>{warning}</span>
-                    </li>
-                  ))}
-                </ul>
               </div>
             )}
           </div>
